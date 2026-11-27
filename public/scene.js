@@ -13,6 +13,8 @@ window.Scene = (function () {
   var mats = {}, lights = {}, dust = null, dustSpeed = null, disc = null;
   var tgt = { x: 0, y: 0 }, smooth = { x: 0, y: 0 }, fps = 0, frames = 0, acc = 0;
   var lost = 0, builds = 0, canvasEl = null, off = null;
+  var canDo = null, gpu = '';                 // проверка поддержки делается один раз
+  var lostAt = [], frozen = false, stillUrl = null, stillAt = 0, stillOn = false, shown = 0, ctxLost = false;
 
   function num(v, d) { return v === undefined || v === null ? d : v; }
   function hex(h) {
@@ -26,7 +28,7 @@ window.Scene = (function () {
   var MARBLE = {
     green: {
       ramp: ['#000704', '#010F09', '#032015', '#063422', '#0A4B33', '#116548', '#2C8A66'],
-      vein: '#C9992F', veinHot: '#FFF3CE', speck: '#3A2410', amount: 2.2, seed: 0.0, floorK: 1.39, 
+      vein: '#C9992F', veinHot: '#FFF3CE', speck: '#3A2410', amount: 2.2, seed: 0.0, off: [33, 210], floorK: 1.39, 
       fog: 0x02110A, bg: 0x010A06, ambient: 0x1A7350, amb: .5,
       key: 0xFFE6A8, accent: 0x7CF0C4, rim: 0x2FBF8E, warm: 0xE0A84A,
       veinColor: 0xE9C86E, shaft: 'rgba(255,236,180,', env: ['#F6E7B8', '#3E7A5E', '#02100A'],
@@ -75,7 +77,19 @@ window.Scene = (function () {
     'uniform float uSeed, uScale, uWarp, uFreq, uBend, uBend2, uSharp, uCut, uAmount;',
     'uniform float uDens0, uDens1, uGrain, uBandY, uDarkA, uBrownA, uDetail;',
     'varying vec2 vP;',
+    /* Случайное число в узле решётки. Формула с синусом сверхчувствительна к
+       последним битам аргумента: видеочипы телефонов на Android считают синус
+       и порядок действий иначе, один и тот же узел получает разные значения в
+       соседних ячейках, шум рвётся по границам ячеек — камень выходит
+       «разрубленным на куски». Вариант LATTICE берёт число из маленькой
+       текстуры, заполненной один раз на процессоре: от точности видеочипа
+       результат не зависит, и считается он быстрее. */
+    '#ifdef LATTICE',
+    'uniform sampler2D uNoise; uniform vec2 uSeedOff;',
+    'float hash(vec2 p){ vec4 t=texture2D(uNoise,(mod(p+uSeedOff,256.0)+0.5)/256.0); return t.r*0.99609375+t.g*0.00389099; }',
+    '#else',
     'float hash(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7))+uSeed)*43758.5453123); }',
+    '#endif',
     'float noise(vec2 p){',
     '  vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f);',
     '  return mix(mix(hash(i),hash(i+vec2(1.0,0.0)),u.x),',
@@ -145,8 +159,49 @@ window.Scene = (function () {
     '}'
   ].join('\n');
 
+  /* ---------- решётка случайных чисел для шума ----------
+     256×256 чисел по 16 бит (два канала), одна и та же последовательность на
+     любом устройстве. Выборка без сглаживания, точно в центр ячейки. */
+  var noiseTex = null;
+  function lattice() {
+    if (noiseTex) return noiseTex;
+    var n = 256 * 256, data = new Uint8Array(n * 4), s = 0x2F6E2B1;
+    for (var i = 0; i < n; i++) {
+      s ^= s << 13; s ^= s >>> 17; s ^= s << 5; s >>>= 0;       // xorshift32
+      data[i * 4] = s & 255; data[i * 4 + 1] = (s >>> 8) & 255; data[i * 4 + 2] = (s >>> 16) & 255; data[i * 4 + 3] = 255;
+    }
+    noiseTex = new THREE.DataTexture(data, 256, 256, THREE.RGBAFormat);
+    noiseTex.magFilter = noiseTex.minFilter = THREE.NearestFilter;
+    noiseTex.wrapS = noiseTex.wrapT = THREE.RepeatWrapping;
+    noiseTex.generateMipmaps = false; noiseTex.flipY = false;
+    noiseTex.needsUpdate = true;
+    return noiseTex;
+  }
+  /* Каким способом считать шум. На Android — решёткой: там формула с синусом
+     рвёт камень. На айфоне и компьютере формула работает, и рисунок прожилок,
+     который уже подобран и принят, остаётся прежним. Решётка даёт тот же
+     камень по характеру, но с другим расположением прожилок; посмотреть её на
+     любом устройстве: адрес с ?stone=new (вернуть: ?stone=old, сбросить: ?stone=auto). */
+  var stoneMode = (function () {
+    var m = null;
+    try {
+      var q = new URL(location.href).searchParams.get('stone');
+      if (q === 'new' || q === 'old') localStorage.setItem('pyr-stone', q);
+      else if (q === 'auto') localStorage.removeItem('pyr-stone');
+      m = localStorage.getItem('pyr-stone');
+    } catch (e) { }
+    if (m === 'new') return true;
+    if (m === 'old') return false;
+    return /Android/i.test(navigator.userAgent || '');
+  })();
+  function marbleShader(main) { return (stoneMode ? '#define LATTICE\n' : '') + MARBLE_GLSL + '\n' + main; }
+
   function marbleUniforms(P) {
+    var seed = P.seed || 0;
     return {
+      uNoise: { value: stoneMode ? lattice() : null },
+      // сдвиг по решётке: у каждой гаммы свой узор; off в таблице гамм задаёт его явно
+      uSeedOff: { value: P.off ? new THREE.Vector2(P.off[0], P.off[1]) : new THREE.Vector2(Math.floor(seed * 7) % 256, Math.floor(seed * 13) % 256) },
       uRamp: { value: P.ramp.map(hex) },
       uVein: { value: hex(P.vein) },
       uVeinHot: { value: hex(P.veinHot) },
@@ -171,8 +226,15 @@ window.Scene = (function () {
     var mat = new THREE.ShaderMaterial({
       uniforms: u,
       vertexShader: 'varying vec2 vP;\nvoid main(){ vP=uv; gl_Position=vec4(position.xy,0.0,1.0); }',
-      fragmentShader: MARBLE_GLSL + '\nvoid main(){ gl_FragColor = marble(vP); }'
+      fragmentShader: marbleShader('void main(){ gl_FragColor = marble(vP); }')
     });
+    /* Размер 1536 — не степень двойки: повтор и мип-уровни для него есть только
+       в WebGL2. На устройстве с WebGL1 такая текстура «неполная» и стены чёрные —
+       там берём 1024. */
+    if (size & (size - 1)) {
+      var caps = renderer.capabilities;
+      if (!caps.isWebGL2 || (caps.maxTextureSize || 0) < size) size = 1024;
+    }
     var rt = new THREE.WebGLRenderTarget(size, size, {
       minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
       wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping,
@@ -227,7 +289,10 @@ window.Scene = (function () {
       var t = new THREE.CanvasTexture(cv);
       t.mapping = THREE.EquirectangularReflectionMapping;
       var p = new THREE.PMREMGenerator(renderer);
+      var old = scene.environment;
       scene.environment = p.fromEquirectangular(t).texture;
+      // генератор и исходная картинка больше не нужны; раньше они копились при каждой сборке и смене камня
+      try { p.dispose(); t.dispose(); if (old && old !== scene.environment) old.dispose(); } catch (e2) { }
     } catch (e) { }
   }
 
@@ -338,7 +403,7 @@ window.Scene = (function () {
   var lastFrame = 0;
   function loop(now) {
     raf = requestAnimationFrame(loop);
-    if (document.hidden) return;
+    if (document.hidden || ctxLost) return;      // контекст отобран — рисовать некуда, ждём возврата
     if (now && now - lastFrame < 15.5) return;
     lastFrame = now || 0;
     var dt = Math.min(clock.getDelta(), .05), t = clock.getElapsedTime();
@@ -370,6 +435,34 @@ window.Scene = (function () {
     renderer.render(scene, camera);
     frames++; acc += dt;
     if (acc > 1) { fps = Math.round(frames / acc); frames = 0; acc = 0; }
+    shown++;
+    if (stillOn && shown > 3) showStill(false);          // живая картинка вернулась — застывший кадр убираем
+    // снимок на случай потери контекста: через секунду после сборки и потом раз в минуту
+    if (shown > 60 && (!stillAt || (now || 0) - stillAt > 60000)) keepStill(now || 0);
+  }
+
+  /* Последний хороший кадр. Когда видеокарта отбирает контекст, холст чернеет до
+     тех пор, пока комната не соберётся заново. Чтобы человек не видел чёрный
+     экран, поверх холста на это время кладётся снимок последнего кадра. */
+  function keepStill(now) {
+    stillAt = now || 1;
+    try {
+      if (!canvasEl || !canvasEl.toBlob) return;
+      canvasEl.toBlob(function (b) {
+        if (!b) return;
+        var img = document.getElementById('glStill');
+        if (!img) return;
+        var url = URL.createObjectURL(b);
+        if (stillOn) { URL.revokeObjectURL(url); return; }   // снимок показывается — не подменяем его на ходу
+        if (stillUrl) URL.revokeObjectURL(stillUrl);
+        stillUrl = url; img.src = url;
+      }, 'image/jpeg', 0.82);
+    } catch (e) { }
+  }
+  function showStill(on) {
+    var img = document.getElementById('glStill');
+    stillOn = !!on && !!stillUrl;
+    if (img) img.classList.toggle('on', stillOn);
   }
 
   function onMove(e) { tgt.x = e.clientX / innerWidth - .5; tgt.y = e.clientY / innerHeight - .5; }
@@ -405,14 +498,40 @@ window.Scene = (function () {
     if (scene && scene.environment) { try { scene.environment.dispose(); } catch (e) { } }
     scene = null; camera = null; mats = {}; lights = {}; dust = null; disc = null;
   }
-  function onLost(e) { e.preventDefault(); lost++; }
-  /* контекст вернулся — пересобираем сцену на том же рендерере */
-  function onRestored() { if (kind && canvasEl) setTimeout(function () { api.enter(kind, canvasEl); }, 50); }
+  function onLost(e) { e.preventDefault(); lost++; ctxLost = true; shown = 0; lostAt.push(Date.now()); showStill(true); }
+  /* Контекст вернулся — пересобираем сцену на том же рендерере. Если он теряется
+     третий раз за минуту, видеокарта с комнатой не справляется: оставляем
+     застывший кадр и больше не дёргаем — музыка и голос от картинки не зависят. */
+  function onRestored() {
+    if (!kind || !canvasEl) return;
+    var t = Date.now();
+    lostAt = lostAt.filter(function (x) { return t - x < 60000; });
+    if (lostAt.length >= 3) { frozen = true; teardown(); return; }
+    setTimeout(function () { if (kind && canvasEl && !frozen) api.enter(kind, canvasEl, true); }, 50);
+  }
 
   var api = {
+    /* Проверка делается ОДИН раз за жизнь страницы. Раньше каждый вызов заводил
+       новый холст и новый графический контекст и не освобождал его, а панель
+       диагностики звала проверку каждую секунду. Chrome на Android держит не
+       больше восьми контекстов: лишний вытесняет самый старый — контекст комнаты.
+       Отсюда чёрный экран каждые десять секунд. */
     supported: function () {
-      try { return !!window.THREE && !!document.createElement('canvas').getContext('webgl'); }
-      catch (e) { return false; }
+      if (canDo !== null) return canDo;
+      canDo = false;
+      try {
+        if (window.THREE) {
+          var c = document.createElement('canvas');
+          var g = c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl');
+          canDo = !!g;
+          if (g) {
+            try { var di = g.getExtension('WEBGL_debug_renderer_info'); if (di) gpu = String(g.getParameter(di.UNMASKED_RENDERER_WEBGL) || '').slice(0, 70); } catch (e1) { }
+            try { var lc = g.getExtension('WEBGL_lose_context'); if (lc) lc.loseContext(); } catch (e2) { }   // пробный контекст сразу отпускаем
+            c.width = c.height = 1;
+          }
+        }
+      } catch (e) { canDo = false; }
+      return canDo;
     },
     /* картинка камня для логотипа и главной страницы — печём тем же шейдером */
     /* Картинки камня печёт один общий рендерер. Раньше на каждую картинку
@@ -431,7 +550,7 @@ window.Scene = (function () {
         var mat = new THREE.ShaderMaterial({
           uniforms: u,
           vertexShader: 'varying vec2 vP;\nvoid main(){ vP=uv; gl_Position=vec4(position.xy,0.0,1.0); }',
-          fragmentShader: MARBLE_GLSL + '\nvoid main(){ vec4 m=marble(vP); gl_FragColor=vec4(m.rgb,1.0); }'
+          fragmentShader: marbleShader('void main(){ vec4 m=marble(vP); gl_FragColor=vec4(m.rgb,1.0); }')
         });
         var rt = new THREE.WebGLRenderTarget(w, h);
         var s = new THREE.Scene(), c = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -456,9 +575,11 @@ window.Scene = (function () {
     /* Графический контекст у комнаты один на всю жизнь страницы. Освобождать
        его насильно нельзя: после этого холст больше не даёт новый контекст —
        на айфоне рисование молча уходит в пустоту, в Chrome падает создание. */
-    enter: function (which, canvas) {
+    enter: function (which, canvas, again) {
       teardown();
       if (!window.THREE) return false;
+      if (!again) { frozen = false; lostAt = []; }     // вход человеком — пробуем заново; пересборка после потери счёт не сбрасывает
+      shown = 0; ctxLost = false;
       kind = MARBLE[which] ? which : 'green';
       var P = MARBLE[kind];
       if (!renderer || canvasEl !== canvas) {
@@ -497,7 +618,8 @@ window.Scene = (function () {
        меняются только текстуры стен, свет и туман. */
     restyle: function (which) {
       if (!renderer || !MARBLE[which]) return false;
-      if (which === kind) return true;        // уже эта гамма — делать нечего
+      if (which === kind && scene) return true;   // уже эта гамма — делать нечего
+      if (!scene || !mats.wall || !mats.floor) return false;   // сцена разобрана (контекст терялся) — пусть соберут заново
       var P = MARBLE[which];
       kind = which;
       var wallRT = bake(P, 1536), floorRT = bake(P, 1024);
@@ -526,11 +648,15 @@ window.Scene = (function () {
     level: function () { return level; },
     fps: function () { return fps; },
     kind: function () { return kind; },
-    stats: function () { return { lost: lost, builds: builds }; },
-    _debug: function () { return { scene: scene, mats: mats, lights: lights, renderer: renderer }; },
+    stats: function () { return { lost: lost, builds: builds, frozen: frozen, gpu: gpu, lattice: stoneMode }; },
+    _debug: function () { return { scene: scene, mats: mats, lights: lights, renderer: renderer, marble: MARBLE }; },
     dispose: function () {
       teardown();
-      kind = null;
+      kind = null; frozen = false; lostAt = [];
+      showStill(false);
+      if (stillUrl) { try { URL.revokeObjectURL(stillUrl); } catch (e) { } stillUrl = null; }
+      stillAt = 0;
+      var im = document.getElementById('glStill'); if (im) im.removeAttribute('src');
       if (renderer) { try { renderer.setRenderTarget(null); renderer.clear(); } catch (e) { } }
     }
   };

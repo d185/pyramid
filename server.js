@@ -118,7 +118,9 @@ function serveFile(res, file, req) {
     if (err || !st.isFile()) { res.writeHead(404); return res.end('нет такого файла'); }
     const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
     const isMedia = /^audio\//.test(type);
-    const cache = isMedia ? 'public, max-age=86400' : 'no-cache';
+    // библиотека трёхмерной графики не меняется никогда — пусть лежит в памяти браузера
+    const cache = isMedia ? 'public, max-age=86400'
+      : path.basename(file) === 'three.min.js' ? 'public, max-age=31536000, immutable' : 'no-cache';
     const head = req && req.method === 'HEAD';
     const range = req && req.headers.range;
 
@@ -175,9 +177,12 @@ const server = http.createServer((req, res) => {
   if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
 
   if (p === '/api/config') {
-    getIceServers().then(ice => {
-      res.writeHead(200, { 'Content-Type': MIME['.json'] });
-      res.end(JSON.stringify({ iceServers: ice, hasTurn: ice.some(x => String(x.urls).includes('turn')) }));
+    /* Пароли ретранслятора по открытому адресу больше не раздаются: любой, кто
+       знал адрес, мог тратить чужой трафик TURN. Их получает только участник
+       комнаты — в приветствии по сокету. Здесь остаётся общедоступный STUN. */
+    iceFor(2500).then(ice => {
+      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ iceServers: publicIce(ice), hasTurn: hasTurn(ice) }));
     });
     return;
   }
@@ -296,7 +301,9 @@ async function getIceServers() {
      подключение к ближайшей. Сервер сам берёт у Cloudflare свежие пароли по
      ключу приложения; ключ в браузер не уходит. */
   if (process.env.CF_TURN_KEY_ID && process.env.CF_TURN_API_TOKEN) {
-    if (iceCache && Date.now() - iceCacheAt < 20 * 3600e3) return iceCache;
+    /* Пароль живёт сутки, обновляем каждые 12 часов: выданному участнику паролю
+       остаётся жить не меньше полусуток, и долгая встреча не упрётся в срок. */
+    if (iceCache && Date.now() - iceCacheAt < 12 * 3600e3) return iceCache;
     try {
       const r = await fetch('https://rtc.live.cloudflare.com/v1/turn/keys/' + encodeURIComponent(process.env.CF_TURN_KEY_ID) + '/credentials/generate-ice-servers', {
         method: 'POST',
@@ -353,9 +360,33 @@ async function getIceServers() {
   return base;
 }
 
+const hasTurn = ice => ice.some(x => String(x.urls).includes('turn'));
+const publicIce = ice => ice.filter(x => !x.username && !x.credential);
+const STUN_ONLY = [{ urls: (process.env.STUN_URL || 'stun:stun.l.google.com:19302').split(',') }];
+/* Настройки связи без долгого ожидания: если поставщик TURN задумался, вход в
+   комнату не должен висеть — отдаём то, что есть, свежие дойдут следующим запросом. */
+function iceFor(timeoutMs) {
+  return Promise.race([
+    getIceServers().catch(() => iceCache || STUN_ONLY),
+    new Promise(r => setTimeout(() => r(iceCache || STUN_ONLY), timeoutMs))
+  ]);
+}
+
 /* ---------- комнаты ---------- */
 const wss = new WebSocketServer({ server });
 const rooms = new Map();
+
+/* В комнате двое. Третий, открывший ту же ссылку, раньше ломал звонок обоим:
+   сигналы связи рассылались всем подряд. Теперь он получает вежливый отказ. */
+const MAX_PEERS = +process.env.MAX_PEERS || 2;
+/* Сколько сервер держит место за участником, у которого пропал сокет. Сокет на
+   телефоне рвётся постоянно — сменилась сеть, экран погас, пришло сообщение, — а
+   голос идёт напрямую и от сокета не зависит. Раньше каждый такой обрыв выглядел
+   как «ушёл и пришёл новый»: звонок рвался, музыка вставала. Теперь собеседник
+   этого не замечает, если участник вернулся за это время. */
+const HOLD = +process.env.PEER_HOLD_MS || 15000;
+/* Сколько тишины от участника считать потерей связи (он шлёт часы каждые 2 с) */
+const GHOST = +process.env.PEER_GHOST_MS || 10000;
 
 function getRoom(id) {
   if (!rooms.has(id)) {
@@ -368,20 +399,25 @@ function getRoom(id) {
   return rooms.get(id);
 }
 
-function send(ws, obj) { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+/* Участник, которому ещё не ушло приветствие, рассылок не получает: иначе список
+   комнаты обгонял приветствие, и клиент не знал собственного номера. */
 function broadcast(room, obj, except) {
-  for (const [id, p] of room.peers) if (id !== except) send(p.ws, obj);
+  for (const [id, p] of room.peers) if (id !== except && !p.pending) send(p.ws, obj);
 }
 function broadcastAll(obj) { for (const room of rooms.values()) broadcast(room, obj); }
 
 function peersInfo(room) {
-  return [...room.peers.entries()].map(([id, p]) => ({ id, name: p.name, role: id === room.masterId ? 'master' : 'guest' }));
+  return [...room.peers.entries()].map(([id, p]) => ({
+    id, name: p.name, role: id === room.masterId ? 'master' : 'guest', away: !p.ws
+  }));
 }
 
 /* Сколько комната ждёт Мастера, если у него оборвалась связь. Вышел сам —
    комната закрывается сразу; пропал — музыка встаёт, и через это время
-   гость тоже уходит на главную. */
-const GRACE = +process.env.MASTER_GRACE_MS || 60000;
+   гость тоже уходит на главную. Пять минут: столько длится обычный телефонный
+   разговор, из-за которого Мастер и пропадает чаще всего. */
+const GRACE = +process.env.MASTER_GRACE_MS || 300000;
 
 /* Комната закрыта: всем оставшимся — сообщение «закрыто» (приложение само
    уходит на главную), потом соединения рвём, а комнату стираем. */
@@ -391,26 +427,33 @@ function closeRoom(room, reason) {
   const left = [...room.peers.values()];
   room.peers.clear();
   room.state.playing = false;
-  setTimeout(() => left.forEach(p => { try { p.ws.close(); } catch (e) { } }), 200);
+  left.forEach(p => clearTimeout(p.awayTimer));
+  setTimeout(() => left.forEach(p => { try { p.ws && p.ws.close(); } catch (e) { } }), 200);
 }
 
-/* Музыка встаёт там, где остановилась: у гостя она больше не должна играть */
-function pauseRoom(room) {
+/* Музыка встаёт там, где остановилась: у гостя она больше не должна играть.
+   auto — паузу поставил сервер, потому что пропал Мастер: когда он вернётся,
+   музыка продолжится сама, нажимать ничего не надо. */
+function pauseRoom(room, auto) {
   const st = room.state;
   if (!st.trackId) return;
+  const was = st.playing;
   if (st.playing) st.offset = Math.max(0, st.offset + Math.max(0, Date.now() - st.startAt) / 1000);
   st.playing = false; st.paused = true; st.startAt = 0; st.firstReadyAt = 0;
+  st.autoPaused = !!auto && was;
   broadcast(room, { type: 'paused', offset: st.offset });
 }
 
-/* Участник ушёл. Мастер пропал — ждём его возвращения GRACE, потом закрываем комнату */
+/* Участник ушёл насовсем. Мастер пропал — ждём его возвращения GRACE, потом закрываем комнату */
 function dropPeer(room, id) {
-  if (!room.peers.has(id)) return;
+  const gone = room.peers.get(id);
+  if (!gone) return;
+  clearTimeout(gone.awayTimer);
   room.peers.delete(id);
   if (room.masterId === id) {
     room.masterId = null; room.masterLeftAt = Date.now();
     if (room.peers.size) {
-      pauseRoom(room);
+      pauseRoom(room, true);
       broadcast(room, { type: 'master-away', graceMs: GRACE });
       setTimeout(() => {
         if (rooms.get(room.id) === room && !room.masterId && room.peers.size &&
@@ -419,8 +462,24 @@ function dropPeer(room, id) {
     }
   }
   if (!room.peers.size) { setTimeout(() => { if (!room.peers.size && rooms.get(room.id) === room) rooms.delete(room.id); }, 120000); return; }
-  broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId });
+  /* Сначала «ушёл такой-то», потом новый список — и всегда с номером ушедшего.
+     Клиент закрывает звонок, только если ушёл именно его собеседник: раньше
+     запоздавшее «ушёл» от старого сокета рвало уже новый звонок у обоих. */
   broadcast(room, { type: 'peer-left', id });
+  broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId });
+  maybeStart(room);
+}
+
+/* Сокет пропал, но место за участником остаётся на HOLD: вернётся с той же
+   страницы — получит прежний номер, и для собеседника ничего не случится. */
+function markAway(room, id) {
+  const p = room.peers.get(id);
+  if (!p || !p.ws) return;
+  p.ws = null; p.awaySince = Date.now();
+  if (p.speaking) { p.speaking = false; broadcast(room, { type: 'speaking', id, on: false }, id); }
+  clearTimeout(p.awayTimer);
+  p.awayTimer = setTimeout(() => { if (room.peers.get(id) === p && !p.ws) dropPeer(room, id); }, HOLD);
+  broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId }, id);
   maybeStart(room);
 }
 
@@ -431,13 +490,13 @@ setInterval(() => {
   const now = Date.now();
   for (const room of rooms.values())
     for (const [id, p] of [...room.peers.entries()])
-      if (now - (p.seen || 0) > 15000) { try { p.ws.terminate(); } catch (e) { } dropPeer(room, id); }
-}, 5000);
+      if (p.ws && now - (p.seen || 0) > GHOST) { const w = p.ws; markAway(room, id); try { w.terminate(); } catch (e) { } }
+}, 2500);
 
 function maybeStart(room) {
   const st = room.state;
   if (!st.trackId || st.playing || st.paused || !room.masterId) return;   // на паузе и без Мастера музыку не запускаем
-  const peers = [...room.peers.values()];
+  const peers = [...room.peers.values()].filter(p => p.ws);               // тех, кто без связи, не ждём
   if (!peers.length) return;
   const ready = peers.filter(p => p.ready === st.trackId);
   if (!ready.length) return;
@@ -459,34 +518,88 @@ wss.on('connection', ws => {
     let m; try { m = JSON.parse(data); } catch (e) { return; }
 
     /* часы: отвечаем как можно быстрее и без обработки */
-    if (m.type === 'ping') { const p = room && room.peers.get(selfId); if (p) p.seen = Date.now(); return send(ws, { type: 'pong', t0: m.t0, t1: Date.now() }); }
+    if (m.type === 'ping') {
+      const p = room && room.peers.get(selfId);
+      if (p && p.ws === ws) p.seen = Date.now();
+      return send(ws, { type: 'pong', t0: m.t0, t1: Date.now() });
+    }
 
     if (m.type === 'hello') {
-      room = getRoom((m.room || 'main').slice(0, 64));
-      selfId = crypto.randomBytes(6).toString('hex');
+      if (room && selfId) return;                       // второе приветствие по тому же сокету
+      const r = getRoom(String(m.room || 'main').slice(0, 64));
       const key = String(m.key || '').slice(0, 64);
-      room.peers.set(selfId, { ws, name: (m.name || 'Гость').slice(0, 40), ready: null, speaking: false, key, seen: Date.now() });
+      const sid = String(m.sid || '').slice(0, 64);     // номер открытой страницы: живёт до её закрытия
+      const name = String(m.name || 'Гость').slice(0, 40);
+      let id = null, resumed = false;
+
+      /* 1. Вернулась та же страница (сокет оборвался и поднялся заново). Номер
+            участника прежний: собеседник не видит ни ухода, ни прихода, звонок
+            между телефонами продолжает жить. */
+      if (sid) for (const [pid, p] of r.peers) if (p.sid === sid && p.key === key) { id = pid; break; }
+      if (id) {
+        const p = r.peers.get(id), old = p.ws;
+        clearTimeout(p.awayTimer); p.awayTimer = null;
+        p.ws = ws; p.seen = Date.now(); p.awaySince = 0; p.name = name; p.pending = true;
+        if (old && old !== ws) { try { old.terminate(); } catch (e) { } }   // прежний сокет — призрак
+        resumed = true;
+      } else {
+        /* 2. То же устройство, но страница другая: её перезагрузили или открыли во
+              второй вкладке. Прежняя запись уходит сразу, без минуты ожидания. */
+        for (const [pid, p] of [...r.peers.entries()]) if (key && p.key === key) {
+          const w = p.ws;
+          send(w, { type: 'closed', reason: 'elsewhere' });
+          clearTimeout(p.awayTimer); r.peers.delete(pid);
+          if (r.masterId === pid) r.masterId = null;    // роль вернётся по ключу тремя строками ниже
+          broadcast(r, { type: 'peer-left', id: pid });
+          if (w) setTimeout(() => { try { w.close(); } catch (e) { } }, 200);
+        }
+        /* 3. Комната на двоих, и оба места заняты */
+        if (r.peers.size >= MAX_PEERS) {
+          send(ws, { type: 'full' });
+          setTimeout(() => { try { ws.close(); } catch (e) { } }, 200);
+          return;
+        }
+        id = crypto.randomBytes(6).toString('hex');
+        r.peers.set(id, { ws, name, ready: null, speaking: false, key, sid, seen: Date.now(), awaySince: 0, awayTimer: null, pending: true });
+      }
+      room = r; selfId = id;
+
       /* Роль Мастера привязана к устройству, а не к соединению. Мастер отправляет
          приглашение, переключается в Сообщения — Safari рвёт соединение. Раньше
          роль в ту же секунду уходила первому оставшемуся. Теперь Мастер, вернувшись
-         с тем же ключом, получает роль обратно, а без него она ждёт его минуту. */
+         с тем же ключом, получает роль обратно, а без него она ждёт его GRACE. */
       if (key && room.masterKey === key) {
         room.masterId = selfId; room.masterLeftAt = 0;
       } else if (!room.masterId && (!room.masterKey || !room.masterLeftAt || Date.now() - room.masterLeftAt > GRACE)) {
         room.masterId = selfId; room.masterKey = key;  // первый вошёл — тот и Мастер
         if (m.style) room.state.style = m.style;       // и он же выбирает комнату
       }
-      send(ws, {
-        type: 'welcome', selfId, room: room.id,
-        masterId: room.masterId, peers: peersInfo(room),
-        state: room.state, tracks: listTracks(), chat: room.chat.slice(-50), serverTime: Date.now()
+      /* Мастер вернулся, а музыку останавливал сервер — она продолжится сама,
+         как только Мастер доложит, что трек у него готов. */
+      const st0 = room.state;
+      if (room.masterId === selfId && st0.autoPaused) { st0.autoPaused = false; st0.paused = false; st0.firstReadyAt = 0; }
+
+      const mine = room, myId = selfId;
+      iceFor(2500).then(ice => {
+        const p = mine.peers.get(myId);
+        if (!p || p.ws !== ws) return;                  // пока ждали настройки связи, сокет сменился
+        p.pending = false;
+        send(ws, {
+          type: 'welcome', selfId: myId, resumed, room: mine.id,
+          masterId: mine.masterId, peers: peersInfo(mine),
+          state: mine.state, tracks: listTracks(), chat: mine.chat.slice(-50), serverTime: Date.now(),
+          iceServers: ice, hasTurn: hasTurn(ice)
+        });
+        broadcast(mine, { type: 'peers', peers: peersInfo(mine), masterId: mine.masterId }, myId);
+        maybeStart(mine);
       });
-      broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId }, selfId);
       return;
     }
 
     if (!room || !selfId) return;
-    const meNow = room.peers.get(selfId); if (meNow) meNow.seen = Date.now();
+    const meNow = room.peers.get(selfId);
+    if (!meNow || meNow.ws !== ws) return;              // сокет уже заменён новым — его сообщения не в счёт
+    meNow.seen = Date.now();
     const isMaster = room.masterId === selfId;
     const st = room.state;
 
@@ -502,8 +615,14 @@ wss.on('connection', ws => {
         broadcast(room, { type: 'style', style: st.style }, selfId);
         break;
 
+      /* свежие настройки связи: клиент просит их перед пересборкой звонка в долгой встрече */
+      case 'ice':
+        iceFor(2500).then(ice => send(ws, { type: 'ice', iceServers: ice, hasTurn: hasTurn(ice) }));
+        break;
+
       case 'select':
         if (!isMaster) return;
+        st.autoPaused = false;
         st.trackId = m.trackId; st.offset = 0; st.playing = false; st.paused = false; st.startAt = 0; st.firstReadyAt = 0;
         for (const p of room.peers.values()) p.ready = null;
         broadcast(room, { type: 'load', trackId: st.trackId, offset: 0 });
@@ -511,6 +630,7 @@ wss.on('connection', ws => {
 
       case 'ended':
         if (!isMaster) return;
+        st.autoPaused = false;
         st.playing = false; st.paused = true; st.offset = 0; st.startAt = 0;   // дослушали: само не начнётся
         break;
 
@@ -524,6 +644,7 @@ wss.on('connection', ws => {
 
       case 'pause':
         if (!isMaster) return;
+        st.autoPaused = false;
         st.offset = Math.max(0, +m.offset || 0);
         st.playing = false; st.paused = true;
         broadcast(room, { type: 'paused', offset: st.offset });
@@ -531,12 +652,14 @@ wss.on('connection', ws => {
 
       case 'resume':
         if (!isMaster) return;
+        st.autoPaused = false;
         st.playing = false; st.paused = false;
         maybeStart(room);
         break;
 
       case 'seek': {
         if (!isMaster) return;
+        st.autoPaused = false;
         st.offset = Math.max(0, +m.offset || 0);
         st.playing = false; st.paused = false;
         st.startAt = Date.now() + 250;
@@ -566,8 +689,15 @@ wss.on('connection', ws => {
       }
 
       case 'leave':
-        // Мастер вышел сам: комната закрывается для всех сразу
-        if (isMaster) closeRoom(room, 'master-left');
+        // Мастер вышел сам: комната закрывается для всех сразу.
+        // Гость вышел сам: место освобождается сразу, без ожидания возврата.
+        if (isMaster) closeRoom(room, 'master-left'); else dropPeer(room, selfId);
+        break;
+
+      /* Страницу закрывают (вкладка, перезагрузка). Ждать возврата незачем:
+         Мастер — музыка встаёт и идёт отсчёт GRACE, гость — просто уходит. */
+      case 'bye':
+        dropPeer(room, selfId);
         break;
 
       case 'transfer': {
@@ -583,7 +713,14 @@ wss.on('connection', ws => {
     }
   });
 
-  ws.on('close', () => { if (room && selfId) dropPeer(room, selfId); });
+  /* Сокет закрылся. Если он всё ещё числится за участником — место держим HOLD;
+     если его уже заменил новый сокет той же страницы, делать нечего. */
+  ws.on('close', () => {
+    if (!room || !selfId) return;
+    const p = room.peers.get(selfId);
+    if (p && p.ws === ws) markAway(room, selfId);
+  });
+  ws.on('error', () => { });
 });
 
 process.on('SIGTERM', () => {

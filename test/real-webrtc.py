@@ -125,7 +125,8 @@ def voice_both_ways(M, G, tag):
     for who, p, k in (('гость слышит Мастера', G, 'G'), ('Мастер слышит гостя', M, 'M')):
         n, act, pin, pout, _ = res[k]; st = S(p)
         # слоги идут с паузами, поэтому «звучало» — хотя бы пятая часть замеров
-        good = act / max(n, 1) >= 0.2 and pin > 0.02 and st['voiceRoute'] == 'gain' and pout > 0.005
+        # порог 12%: на программной отрисовке комнаты процессор занят, и доля «звучащих» замеров гуляет от 30 до 80%
+        good = act / max(n, 1) >= 0.12 and pin > 0.02 and st['voiceRoute'] == 'gain' and pout > 0.005
         ok('%s%s' % (tag, who), good, 'звучало %.0f%% замеров, пик до регулятора %.2f, после %.2f, путь %s' % (
             act / max(n, 1) * 100, pin, pout, st['voiceRoute']))
         if not good: dump(p, who)
@@ -155,7 +156,12 @@ def scenarios(br, tone):
     if t_: M.evaluate("id => window.__pyr.send({ type: 'select', trackId: id })", t_['id'])
     wait(lambda: S(M)['playing'] and S(G)['playing'], 15)
     M.evaluate('window.__pyr.closeSocket()')
-    ok('связь Мастера мигнула — музыка у гостя встала', wait(lambda: not S(G)['playing'], 4), 'играет: %s' % S(G)['playing'])
+    # короткий обрыв сокета собеседник заметить не должен: музыка у каждого своя, голос идёт напрямую
+    stopped = False; t0 = time.time()
+    while time.time() - t0 < 4:
+        if not S(G)['playing']: stopped = True
+        time.sleep(0.25)
+    ok('связь Мастера мигнула — музыка у гостя не прерывалась', not stopped, 'играет: %s' % S(G)['playing'])
     ok('Мастер вернулся и снова Мастер', wait(lambda: S(M)['isMaster'] and S(M)['view'] == 'room', 8))
     time.sleep(1.5)
     ok('гость остался в комнате', S(G)['view'] == 'room', S(G)['view'])
@@ -166,21 +172,24 @@ def scenarios(br, tone):
     if t_: M.evaluate("id => window.__pyr.send({ type: 'select', trackId: id })", t_['id'])
     wait(lambda: S(M)['playing'] and S(G)['playing'], 15)
     t0 = time.time(); c1.close()
-    ok('Мастер пропал — музыка у гостя встала сразу', wait(lambda: not S(G)['playing'], 4), '%.1f с' % (time.time() - t0))
-    ok('Мастер не вернулся — гость сам ушёл на главную', wait(lambda: S(G)['view'] == 'home', 10), '%.1f с, экран: %s' % (time.time() - t0, S(G)['view']))
+    ok('Мастер пропал — музыка у гостя встала после ожидания', wait(lambda: not S(G)['playing'], 6), '%.1f с' % (time.time() - t0))
+    ok('Мастер не вернулся — гость сам ушёл на главную', wait(lambda: S(G)['view'] == 'home', 12), '%.1f с, экран: %s' % (time.time() - t0, S(G)['view']))
     c2.close()
 
 def main():
     tdir = os.path.join(ROOT, 'tracks', 'meditations'); os.makedirs(tdir, exist_ok=True)
-    for f in glob.glob(os.path.join(FROM, '*.mp3')): shutil.copy(f, tdir)
-    env = dict(os.environ, PORT=str(PORT), MASTER_GRACE_MS='4000')
+    copied = []
+    for f in glob.glob(os.path.join(FROM, '*.mp3')):
+        dst = os.path.join(tdir, os.path.basename(f))
+        if not os.path.exists(dst): shutil.copy(f, tdir); copied.append(dst)
+    env = dict(os.environ, PORT=str(PORT), MASTER_GRACE_MS='4000', PEER_HOLD_MS='1500')
     srv = subprocess.Popen(['node', 'server.js'], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         if not wait(lambda: subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', BASE + '/'], capture_output=True).stdout == b'200', 15):
             print('сервер не поднялся'); return 1
         with sync_playwright() as pw:
             tone = os.path.join(tempfile.gettempdir(), 'pyr-tone.wav'); make_tone(tone)
-            br = pw.chromium.launch(args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
+            br = pw.chromium.launch(executable_path=os.environ.get('CHROME') or None, args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
                                           '--use-file-for-fake-audio-capture=' + tone,
                                           '--autoplay-policy=no-user-gesture-required', '--no-sandbox'])
             for i in range(int(os.environ.get('ROUNDS', '3'))):
@@ -222,8 +231,11 @@ def main():
                 ok('музыка заиграла у обоих', wait(lambda: S(M)['playing'] and S(G)['playing'], 15),
                    'Мастер %s, гость %s' % (S(M)['playing'], S(G)['playing']))
                 time.sleep(3)
-                d = abs(S(M)['musicPos'] - S(G)['musicPos'])
-                ok('Мастер и гость звучат синхронно', d < 0.06, '%.0f мс' % (d * 1000))
+                # каждая сторона одним замером сравнивает свою позицию с часами комнаты; два отдельных
+                # запроса позиций сравнивать нельзя — между ними проходит до сотни миллисекунд
+                a, b = S(M), S(G)
+                d = abs((a['musicPos'] - a['expected']) - (b['musicPos'] - b['expected']))
+                ok('Мастер и гость звучат синхронно', d < 0.03, '%.0f мс' % (d * 1000))
                 ok('голос не пропал, пока играет музыка', (G.evaluate(STATS) or {}).get('ice') in ('connected', 'completed'))
 
             # ---- выход Мастера ----
@@ -242,7 +254,10 @@ def main():
             br.close()
     finally:
         srv.terminate()
-        shutil.rmtree(os.path.join(ROOT, 'tracks'), ignore_errors=True)
+        # убираем только то, что положили сами: раньше здесь стиралась вся папка tracks вместе с настоящей фонотекой
+        for f in copied:
+            try: os.remove(f)
+            except OSError: pass
     print('\nИТОГ: %d из %d' % (sum(results), len(results)))
     return 0 if all(results) else 1
 

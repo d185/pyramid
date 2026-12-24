@@ -1,11 +1,11 @@
 'use strict';
 /*
  * Клиент Pyramid.
- * Три независимых механизма:
- *   1) часы — общее время с сервером, точность порядка единиц миллисекунд;
- *   2) музыка — свой файл у каждого, заводится по общему времени, дрейф правится темпом;
- *   3) голос — WebRTC напрямую между устройствами, через <audio>, а не через Web Audio.
- * Музыка НИКОГДА не идёт через микрофон: в микрофон она только просачивается,
+ * Здесь: общие часы, связь с сервером, экраны и кнопки. Рядом лежат:
+ *   music.js   — музыка: свой файл у каждого, звучит по общим часам;
+ *   voice.js   — голос: прямая связь между устройствами, каждый с каждым;
+ *   meeting.js — кто в комнате, таймер, память о встрече.
+ * Музыка никогда не идёт через микрофон: в микрофон она только просачивается,
  * и эту утечку давит эхоподавление.
  */
 
@@ -78,10 +78,10 @@ const ui = {
 var roomStyle = 'green';   // какая комната открыта у обоих
 
 /* ---------------- язык ---------------- */
-/* Язык: выбранный вручную, а в первый раз — язык телефона. Раньше гость по
-   ссылке всегда видел английский. */
-let lang = localStorage.getItem('pyr-lang')
-  || (navigator.languages || [navigator.language || 'en']).map(x => String(x).slice(0, 2).toLowerCase()).find(x => window.I18N[x]) || 'en';
+/* По умолчанию английский. Пригласивший передаёт свой язык в ссылке, поэтому гость
+   сразу видит понятное; выбранный руками язык важнее всего. */
+const linkLang = new URL(location).searchParams.get('lang');
+let lang = localStorage.getItem('pyr-lang') || linkLang || 'en';
 if (!window.I18N[lang]) lang = 'en';
 
 function t(key, vars) {
@@ -90,10 +90,13 @@ function t(key, vars) {
   return s;
 }
 
+/* подсказка мышью и имя кнопки для тех, кто слушает экран, — одно и то же */
+function caption(el, key) { el = typeof el === 'string' ? $(el) : el; const s = t(key); el.title = s; el.setAttribute('aria-label', s); }
 function applyLang() {
   document.documentElement.lang = lang;
+  ui.lang.value = $('#gateLang').value = lang;
   $('#gateLead').textContent = roomId ? t(ownRooms.has(roomId) ? 'gate.lead' : 'gate.invited', { room: roomId }) : t('gate.leadnew');
-  $('#name').placeholder = t('gate.name');
+  $('#name').placeholder = t('gate.name'); $('#name').setAttribute('aria-label', t('gate.name'));
   $('#enter').textContent = t('gate.enter');
   $('#gateMic').textContent = t('gate.mic');
   ui.libLbl.textContent = t('lib.btn');
@@ -104,24 +107,28 @@ function applyLang() {
   ui.chatInput.placeholder = t('chat.placeholder');
   $('#invLbl').textContent = t('btn.invite');
   $('#trfLbl').textContent = t('btn.transfer');
-  ui.invite.title = t('btn.invite');
-  ui.transfer.title = t('btn.transfer');
-  ui.toRooms.title = t('room.change');
-  $('#diagBtn').title = t('diag.title');
+  caption(ui.invite, 'btn.invite');
+  caption(ui.transfer, 'btn.transfer');
+  caption(ui.toRooms, 'room.change');
+  caption($('#diagBtn'), 'diag.title');
   $('#rmLbl').textContent = t('btn.room');
   requestAnimationFrame(fitBar);
   $('#exitLbl').textContent = t('btn.exit');
-  ui.hpSpk.title = t('mode.speaker');
-  ui.hpHp.title = t('mode.headphones');
-  $('#musicBtn').title = t('vol.music');
-  $('#voiceBtn').title = t('vol.voice');
-  $('#micOn').title = t('mic.live');
-  $('#micOff').title = t('mic.muted');
-  ui.chatInput.placeholder = t('chat.placeholder');
-  $('#musicBtn').title = t('vol.music');
-  $('#voiceBtn').title = t('vol.voice');
-  ui.back15.title = t('tr.back15'); ui.play.title = t('tr.play');
-  ui.pause.title = t('tr.pause'); ui.stop.title = t('tr.stop'); ui.fwd15.title = t('tr.fwd15');
+  caption(ui.hpSpk, 'mode.speaker');
+  caption(ui.hpHp, 'mode.headphones');
+  caption($('#musicBtn'), 'vol.music');
+  caption($('#voiceBtn'), 'vol.voice');
+  caption($('#micOn'), 'mic.live');
+  caption($('#micOff'), 'mic.muted');
+  caption(ui.back15, 'tr.back15'); caption(ui.play, 'tr.play');
+  caption(ui.pause, 'tr.pause'); caption(ui.stop, 'tr.stop'); caption(ui.fwd15, 'tr.fwd15');
+  caption('#timerBtn', 'timer.btn'); caption('#chatSend', 'chat.send'); caption('#libClose', 'a.close');
+  ui.chatInput.setAttribute('aria-label', t('chat.placeholder')); ui.seek.setAttribute('aria-label', t('tr.seek'));
+  ui.music.setAttribute('aria-label', t('vol.music')); ui.voice.setAttribute('aria-label', t('vol.voice'));
+  $('#hpSeg').setAttribute('role', 'group'); $('#hpSeg').setAttribute('aria-label', t('a.mode'));
+  $('#micSeg').setAttribute('role', 'group'); $('#micSeg').setAttribute('aria-label', t('a.mic'));
+  ui.lang.setAttribute('aria-label', t('a.lang')); $('#gateLang').setAttribute('aria-label', t('a.lang'));
+  if (people.length) renderRole(people);
   ui.duck.textContent = t('duck.badge');
   $('#diagTitle').textContent = t('diag.title');
   $('#diagHint').textContent = t('diag.hint');
@@ -138,8 +145,6 @@ function applyLang() {
   $('#goRooms').textContent = t('home.enter');
   $('#enterTop').textContent = t('home.signin');
   $('#roomsTitle').textContent = t('home.rooms');
-  $('#goRooms').textContent = t('home.enter');
-  $('#enterTop').textContent = t('home.signin');
   $('#roomsHint').textContent = t('home.roomshint');
   $('#tHolTitle').textContent = t('home.holidays');
   $('#tQuotesTitle').textContent = t('home.quotes');
@@ -159,9 +164,10 @@ function applyLang() {
 
 function renderToday() {
   var d = new Date();
+  window.DAYS.load(d, renderToday);
   $('#tDate').textContent = d.toLocaleDateString(lang, { weekday: 'long', day: 'numeric', month: 'long' });
   $('#tHol').innerHTML = window.DAYS.pick(d, lang).map(function (x) {
-    return '<div><span class="dot">◆</span><span>' + x.text + '</span></div>';
+    return '<div><span class="dot" aria-hidden="true">◆</span><span>' + esc(x.text) + '</span></div>';
   }).join('');
   $('#tQuotes').innerHTML = window.DAYS.twoQuotes(d, lang).map(function (q) {
     return '<figure class="quote"><q>' + q.text + '</q><cite>' + q.who + '</cite></figure>';
@@ -252,1054 +258,10 @@ function onPong(m) {
   else clock.offset += Math.max(-2, Math.min(2, diff));
 }
 
-/* ---------------- 2. музыка ---------------- */
-/* Раньше трек целиком расшифровывался в память: 8 минут — это 180 МБ,
-   получас — больше 600. Айфон на этом отказывался открывать файл
-   («нужен другой формат») или Safari убивал вкладку и перезагружал её.
-   Теперь музыка идёт потоком через обычный звуковой элемент: в памяти
-   держится лишь несколько секунд, длина трека значения не имеет. */
-let actx = null, musicGain = null, duckGain = null, voiceGain = null, actxAfterMic = false;
-/* Голосу нужен звуковой движок, созданный ПОСЛЕ включения микрофона: на айфоне
-   движок, созданный раньше, получает голоса пустыми. Обычно это тот же движок,
-   что у музыки. Но если микрофон дали позже — например, гость сначала отказал, —
-   для голоса заводится отдельный, свежий движок. */
-let vctx = null, vctxAfterMic = false;
-function ensureVoiceCtx(force) {
-  if (vctx && !force) return;
-  if (vctx && vctx !== actx) { try { vctx.close(); } catch (e) { } }   // лишние движки закрываем: айфон даёт их мало
-  if (actx && actxAfterMic) vctx = actx;
-  else { try { vctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { vctx = actx; } }
-  if (!vctx) return;
-  vctxAfterMic = !!localStream;
-  voiceGain = vctx.createGain();
-  voiceGain.gain.value = Math.pow(+ui.voice.value / 100, 1.5);
-  voiceGain.connect(vctx.destination);
-  outAn = vctx.createAnalyser(); outAn.fftSize = 512;
-  voiceGain.connect(outAn);
-  if (vctx !== actx) vctx.onstatechange = () => { if (vctx.state !== 'running') wakeAudio(); };
-  if (vctx.state !== 'running') { try { vctx.resume().catch(() => { }); } catch (e) { } }
-  voiceNode = null; remoteAn = null;
-  if (remoteStream && connectedNow()) probeVoice(remoteStream);
-}
-/* ---------- музыка: расшифровка по кускам и игра буферами ----------
-   Раньше музыка шла через звуковой элемент, пропущенный в движок способом
-   createMediaElementSource. На айфоне это давняя ошибка WebKit: звук трещит
-   и прерывается, особенно при подстройке скорости (отчёты 211394, 215314,
-   221553 и жалобы проигрывателя wavesurfer.js). А звук, выведенный буферами
-   прямо в движок, на айфоне идёт в громкий динамик даже в режиме звонка.
-   Целиком трек в память не помещается, поэтому — куски по 20 секунд со
-   склейкой по совпадению звука (модуль chunker.js), в памяти три куска. */
-const CHUNK_SEC = 20, PRE = 40, FADE = 0.015;
-let musicBlocked = false, stalls = 0;
-let buffer = null;                 // признак «трек готов»: { duration }
-let playing = false, serverStartAt = 0, serverOffset = 0, pos = 0, rate = 1;
-let drift = 0, corrections = 0, hardResyncs = 0, loadToken = 0;
-let track = null;                  // { parsed, plan, chunks: Map, spfCtx, delta, whole }
-let sched = [];                    // запущенные куски: { k, src, gain, from, to }
-let anchorCtx = 0, anchorTrack = 0; // в момент anchorCtx звучит секунда anchorTrack
-
-function blessMusic() { }          // звукового элемента для музыки больше нет — разрешать нечего
-let wakeTimer = null;
-function wakeAudio() {
-  if (!document.body.classList.contains('in-room')) return;
-  const tryNow = () => {
-    if (!document.body.classList.contains('in-room')) { clearInterval(wakeTimer); wakeTimer = null; return; }   // вышли — не будим
-    let ok = true;
-    [actx, vctx].forEach(c => { if (c && c.state !== 'running') { ok = false; c.resume().catch(() => { }); } });
-    if (ok) { clearInterval(wakeTimer); wakeTimer = null; musicBlocked = false; }
-  };
-  tryNow();
-  if (!wakeTimer) wakeTimer = setInterval(tryNow, 1000);
-}
-function retryMusic() {
-  if (actx && actx.state !== 'running') actx.resume().then(() => { if (actx.state === 'running') musicBlocked = false; }).catch(() => { });
-  if (vctx && vctx !== actx && vctx.state !== 'running') vctx.resume().catch(() => { });
-}
-['touchend', 'click', 'keydown'].forEach(ev => document.addEventListener(ev, retryMusic, { passive: true }));
-
-let keepAlive = null;
-function silenceStream(ctx) {
-  const osc = ctx.createOscillator(), dst = ctx.createMediaStreamDestination();
-  osc.connect(dst); osc.start();
-  const tr = dst.stream.getAudioTracks()[0];
-  if (tr) tr.enabled = false;
-  return dst.stream;
-}
-function initAudio() {
-  if (actx) return;
-  try {
-    actx = new (window.AudioContext || window.webkitAudioContext)();
-  } catch (e) { noteError(t('toast.noaudio')); return; }
-  musicGain = actx.createGain();
-  duckGain = actx.createGain();
-  musicGain.gain.value = musicGainFor(+ui.music.value);
-  duckGain.gain.value = 1;
-  musicGain.connect(duckGain).connect(actx.destination);
-  actxAfterMic = !!localStream;
-  /* Айфон может прервать движок, когда начинается звонок. Пока микрофон включён,
-     будить его можно без касания — пробуем сразу и повторяем каждую секунду. */
-  actx.onstatechange = () => { if (actx.state !== 'running') wakeAudio(); };
-  /* Как у веб-Телеграма: звуковой элемент всё время играет беззвучный поток —
-     так звук страницы остаётся «разогретым» и не засыпает между касаниями. */
-  try {
-    keepAlive = new Audio();
-    keepAlive.setAttribute('playsinline', 'true');
-    keepAlive.srcObject = silenceStream(actx);
-    const p = keepAlive.play(); if (p && p.catch) p.catch(() => { });
-  } catch (e) { }
-}
-
-function decodeAB(ab) {
-  return new Promise((res, rej) => {
-    try { const r = actx.decodeAudioData(ab, res, rej); if (r && r.then) r.then(res, rej); }
-    catch (e) { rej(e); }
-  });
-}
-function monoOf(ab) {
-  const ch = []; for (let i = 0; i < Math.min(2, ab.numberOfChannels); i++) ch.push(ab.getChannelData(i));
-  return MP3Chunker.mono(ch);
-}
-
-/* Байты куска k: сервер отдаёт его готовым маленьким файлом */
-function chunkBytes(T, k) {
-  if (T.bytes.has(k)) return T.bytes.get(k);
-  const p = (async () => {
-    for (let n = 0; ; n++) {
-      if (T !== track && T !== loadingTrack) throw new Error('cancelled');
-      try {
-        const r = await fetch(T.src + '?k=' + k + '&v=' + T.ver);
-        if (r.ok) { const b = await r.arrayBuffer(); T.gotChunks++; return b; }
-        if (r.status === 404) throw Object.assign(new Error('missing'), { final: true });
-      } catch (e) { if (e.final) throw e; }
-      await sleep(Math.min(5000, 700 * (n + 1)));      // сеть пропала — пробуем, пока трек нужен
-    }
-  })();
-  T.bytes.set(k, p);
-  p.catch(() => T.bytes.delete(k));
-  return p;
-}
-/* Запас вперёд. Пока играет один кусок, следующие докачиваются в фоне, не быстрее
-   RATE: голосу нужен свободный канал. Через минуту-другую у каждого лежит весь
-   остаток трека, и пропажа сети музыку не прерывает. */
-async function fillAhead(T, from) {
-  const turn = T.fill = {};
-  for (let k = from; k < T.plan.length; k++) {
-    if (T.bytes.has(k)) continue;
-    const t0 = performance.now();
-    let b; try { b = await chunkBytes(T, k); } catch (e) { return; }
-    if (T.fill !== turn || T !== track) return;        // перемотали или сменили трек
-    // первые два куска вперёд — без задержки: это запас на ближайшие сорок секунд
-    if (k >= from + 2) await sleep(Math.max(0, b.byteLength / (RATE * rateScale) * 1000 - (performance.now() - t0)));
-    if (T.fill !== turn || T !== track) return;
-  }
-}
-
-/* Поправка этого браузера. Начало файла расшифровщики обрабатывают по-своему и
-   обрезают на десятки миллисекунд, середину — нет. Кто начал слушать с середины,
-   этой разницы не знал и звучал сдвинутым относительно собеседника. Меряем её на
-   двух коротких отрывках из первых секунд трека. */
-function calibrate(T) {
-  if (T.cal) return T.cal;
-  return T.cal = (async () => {
-    try {
-      const FROM = 80, TO = 240;
-      const get = async r => decodeAB(await (await fetch(T.src + '?k=' + r + '&v=' + T.ver)).arrayBuffer());
-      const [a, b] = await Promise.all([get('0-' + TO), get(FROM + '-' + TO)]);
-      const expect = Math.round(FROM * T.spfCtx);
-      const r = MP3Chunker.align(monoOf(a), monoOf(b), Math.round(60 * T.spfCtx), expect, Math.round(3000 * actx.sampleRate / 44100));
-      T.calScore = r.score;
-      if (r.score > 0.6) { T.delta = r.lag - expect; return; }
-      // в начале тишина — сравнивать нечего; меряем на стыке первых двух кусков
-      if (track === T && T.plan.length > 1) { await getChunk(0); await getChunk(1); }
-    } catch (e) { }
-  })();
-}
-
-/* Расшифровать кусок k и найти, с какого отсчёта трека он начинается */
-async function getChunk(k) {
-  const T = track;
-  if (!T) return null;
-  if (T.whole) return T.chunks.get(0);
-  const had = T.chunks.get(k);
-  if (had) return had.ab ? had : had.p;
-  const c = T.plan[k];
-  if (!c) return null;
-  const p = (async () => {
-    const raw = await chunkBytes(T, k);
-    if (track !== T) throw new Error('cancelled');
-    const ab = await decodeAB(raw.slice(0));           // расшифровщик забирает память себе — отдаём копию
-    let start;
-    if (k === 0) start = 0;
-    else {
-      // по совпадению звука с предыдущим куском, если он под рукой
-      const prevEntry = T.chunks.get(k - 1);
-      const prev = prevEntry && prevEntry.ab ? prevEntry : (prevEntry && await prevEntry.p);
-      if (prev && prev.ab) {
-        const expect = Math.round((c.from - T.plan[k - 1].from) * T.spfCtx);
-        const r = MP3Chunker.align(monoOf(prev.ab), monoOf(ab), Math.round((PRE - 20) * T.spfCtx), expect,
-          Math.round(3000 * actx.sampleRate / 44100));
-        start = prev.start + (r.score > 0.6 ? r.lag : expect);
-        T.lastScore = r.score;
-        if (r.score > 0.6) { T.delta = start - c.from * T.spfCtx; T.cal = Promise.resolve(); }   // запомнить задержку этого браузера
-      } else {
-        await calibrate(T);
-        start = Math.round(c.from * T.spfCtx + (T.delta || 0));   // перемотка в середину: по счёту кадров
-      }
-    }
-    const e = { k, ab, start, p: null };
-    if (track === T) T.chunks.set(k, e);
-    return e;
-  })();
-  T.chunks.set(k, { k, p });
-  try { return await p; } catch (e) { T.chunks.delete(k); throw e; }
-}
-/* с какого отсчёта трека играет кусок k (у первого — с нуля, у остальных — после разгона) */
-function playFrom(e) { return e.k === 0 ? 0 : e.start + Math.round((PRE - 8) * track.spfCtx); }
-function chunkOfSample(sample) {
-  if (!track || track.whole) return 0;
-  const f = sample / track.spfCtx;
-  return Math.max(0, Math.min(track.plan.length - 1, Math.floor(f / track.plan[0].to)));
-}
-
-/* моменты движка ↔ общие часы сервера */
-function outLatency() { return actx ? (actx.outputLatency || actx.baseLatency || 0) : 0; }
-function ctxForServer(ts) { return actx.currentTime + (ts - now()) / 1000 - outLatency(); }
-function expectedPos() { return serverOffset + (now() - serverStartAt) / 1000; }
-function musicPos() {
-  if (!playing || !actx) return serverOffset;
-  return anchorTrack + (actx.currentTime - anchorCtx);
-}
-
-/* Запустить кусок e так, чтобы он вступил ровно с отсчёта трека fromSample */
-function launch(e, fromSample, fadeIn) {
-  const sr = actx.sampleRate;
-  // привязка заново к общим часам при каждом куске — так расхождение не накапливается
-  anchorCtx = ctxForServer(serverStartAt);
-  anchorTrack = serverOffset;
-  const whenTrack = fromSample / sr;
-  let when = anchorCtx + (whenTrack - anchorTrack);
-  let offset = (fromSample - e.start) / sr;
-  const late = actx.currentTime + 0.02 - when;
-  if (late > 0) { when += late; offset += late; fromSample += Math.round(late * sr); }
-  if (offset >= e.ab.duration) return null;
-  const src = actx.createBufferSource(), g = actx.createGain();
-  src.buffer = e.ab;
-  src.connect(g).connect(musicGain);
-  if (fadeIn) { g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(1, when + FADE); }
-  src.start(when, Math.max(0, offset));
-  const item = { k: e.k, src, gain: g, from: fromSample, startCtx: when };
-  src.onended = () => { sched = sched.filter(x => x !== item); };
-  sched.push(item);
-  return item;
-}
-
-/* Подготовить следующий кусок заранее и вклеить его в нужный момент */
-let scheduling = false;
-async function scheduleAhead() {
-  if (scheduling || !playing || !track || track.whole || !actx) return;
-  const last = sched[sched.length - 1];
-  /* Играем, а в очереди пусто: сеть не успела или кусок опоздал. Раньше так и
-     оставалась тишина с надписью «играет». Берём то место, где комната сейчас. */
-  if (!last) { startAt(serverStartAt, serverOffset); return; }
-  const k = last.k + 1;
-  if (k >= track.plan.length || sched.some(x => x.k === k)) return;
-  const lastEntry = track.chunks.get(last.k);
-  if (!lastEntry || !lastEntry.ab) return;
-  const secLeft = (lastEntry.start + lastEntry.ab.length) / actx.sampleRate - musicPos();
-  if (secLeft > 8) return;                       // рано — память бережём
-  scheduling = true;
-  try {
-    const tok = loadToken;
-    const e = await getChunk(k);
-    if (!e || tok !== loadToken || !playing) return;
-    fillAhead(track, k + 1);
-    const from = playFrom(e);
-    const cur = sched.find(x => x.k === k - 1);
-    const item = launch(e, from, true);
-    if (item && cur) {                           // старый кусок гаснет там же, где вступает новый
-      cur.gain.gain.setValueAtTime(1, item.startCtx);
-      cur.gain.gain.linearRampToValueAtTime(0, item.startCtx + FADE);
-      try { cur.src.stop(item.startCtx + FADE + 0.01); } catch (er) { }
-    } else if (!item) stalls++;
-    // память: держим только соседние куски
-    for (const key of [...track.chunks.keys()]) if (key < k - 1) track.chunks.delete(key);
-  } catch (er) { stalls++; }
-  finally { scheduling = false; }
-}
-
-function stopSource() {
-  sched.forEach(x => { try { x.src.onended = null; x.src.stop(); } catch (e) { } });
-  sched = [];
-  playing = false;
-}
-
-let starting = null;
-async function startAt(startAtServer, offset) {
-  if (!buffer || !track) return;
-  if (starting && starting.at === startAtServer && starting.offset === offset && starting.T === track) return;   // это место уже готовится
-  stopSource();
-  serverStartAt = startAtServer; serverOffset = offset;
-  const me = starting = { at: startAtServer, offset, T: track };
-  const tok = ++loadToken;
-  try {
-    /* Без касания телефон движок не запустит, и ожидание может не кончиться
-       никогда — ждём недолго и показываем подсказку «коснитесь экрана». */
-    if (actx.state !== 'running') await Promise.race([actx.resume().catch(() => { }), sleep(500)]);
-    if (tok !== loadToken) return;
-    if (actx.state !== 'running') { musicBlocked = true; toast(t('toast.tapmusic')); }
-    const T = track, sr = actx.sampleRate;
-    if (expectedPos() >= buffer.duration) { serverOffset = 0; setState('state.ended'); if (isMaster) wsSend({ type: 'ended' }); return; }
-    let e, k;
-    for (;;) {
-      k = chunkOfSample(Math.max(0, Math.round(expectedPos() * sr)));
-      const slow = setTimeout(() => { if (tok === loadToken) setState('state.loading'); }, 600);
-      try { e = await getChunk(k); }
-      catch (er) { if (tok === loadToken) reportTrack(currentTrack, er.message === 'missing' ? 'network' : 'badformat'); return; }
-      finally { clearTimeout(slow); }
-      if (tok !== loadToken) return;
-      if (chunkOfSample(Math.max(0, Math.round(expectedPos() * sr))) === k) break;   // пока качали, комната ушла в следующий кусок
-    }
-    playing = true;
-    // если перемотали глубже начала куска — стартуем с нужного места внутри него
-    launch(e, Math.max(playFrom(e), Math.round(expectedPos() * sr)), k > 0);
-    if (!T.whole) {
-      for (const key of [...T.chunks.keys()]) if (Math.abs(key - k) > 1) T.chunks.delete(key);   // память: только соседние куски
-      fillAhead(T, k + 1);
-    }
-    setState('state.playing');
-  } finally { if (starting === me) starting = null; }
-}
-
-/* Загрузка трека. Сервер присылает оглавление и отдаёт трек кусками по 20 секунд —
-   с любого места сразу. Скорость фоновой докачки ограничена: частые пакеты голоса
-   не любят длинной очереди перед собой. 120 КБ/с — это в 5–7 раз быстрее, чем нужно
-   для звука. Если голос проседает, скорость падает ещё вдвое с лишним (rateScale). */
-const RATE = 120 * 1024;
-let rateScale = 1;
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-/* файл целиком — для форматов, которые по кускам не режутся (wav, flac, ogg…) */
-async function downloadWhole(T, onStep) {
-  for (let n = 0; ; n++) {
-    try {
-      const r = await fetch(T.src);
-      if (!r.ok) throw Object.assign(new Error('http'), { status: r.status, final: r.status < 500 });
-      const total = +r.headers.get('Content-Length') || T.size, rd = r.body.getReader(), parts = [];
-      let got = 0;
-      for (;;) {
-        const { done, value } = await rd.read(); if (done) break;
-        if (T !== loadingTrack) { rd.cancel().catch(() => { }); throw Object.assign(new Error('cancelled'), { final: true }); }
-        parts.push(value); got += value.length; onStep(got / total);
-      }
-      return await new Blob(parts).arrayBuffer();
-    } catch (e) { if (e.final || n >= 4) throw e; await sleep(1500); }
-  }
-}
-function reportTrack(tr, reason) {
-  setState(reason === 'badformat' ? 'state.badformat' : 'state.loadfail');
-  const text = t('bad.' + reason, { title: tr ? tr.title : '' });
-  toast(text);
-  if (ws && ws.readyState === 1) wsSend({ type: 'note', text });
-}
-
-/* Что сейчас происходит в комнате — по последнему слову сервера. Пока трек
-   грузится, комната может встать на паузу или уйти вперёд; раньше загрузка
-   доигрывала старую команду, и у гостя звучало то, что у Мастера уже стоит. */
-let roomPlay = { trackId: null, playing: false, startAt: 0, offset: 0 };
-function followRoom() {
-  if (!buffer || !track || !currentTrack || currentTrack.id !== roomPlay.trackId) return;
-  if (roomPlay.playing) {
-    const inStep = playing && serverStartAt === roomPlay.startAt && Math.abs(serverOffset - roomPlay.offset) < 0.01;
-    if (!inStep) startAt(roomPlay.startAt, roomPlay.offset); else setState('state.playing');
-  } else {
-    if (playing || starting) { stopSource(); loadToken++; }
-    serverOffset = roomPlay.offset; pos = roomPlay.offset;
-  }
-}
-
-/* Один трек — одна загрузка. Раньше команда «играть», пришедшая до конца
-   загрузки, начинала её сначала: на медленной сети гость не догонял никогда. */
-let loadingTrack = null, loading = null;
-function loadTrack(trackId) {
-  if (loading && loading.id === trackId) return loading.p;
-  if (currentTrack && currentTrack.id === trackId && buffer && track) {   // уже загружен: качать нечего
-    stopSource(); loadToken++;
-    setState('state.ready');
-    wsSend({ type: 'ready', trackId });
-    return Promise.resolve();
-  }
-  const me = loading = { id: trackId, p: null };
-  me.p = doLoad(trackId).finally(() => { if (loading === me) loading = null; });
-  return me.p;
-}
-/* Сколько минут телефон выдержит трек, расшифрованный целиком: минута — это
-   23 МБ памяти. Дальше Safari закрывает страницу, и человек вылетает из комнаты. */
-const WHOLE_MAX_MIN = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform || '')) ? 15 : 60;
-
-async function doLoad(trackId) {
-  const tr = tracks.find(x => x.id === trackId);
-  if (!tr) return;
-  const token = ++loadToken;
-  currentTrack = tr;
-  ui.title.textContent = tr.title;
-  setState('state.loading');
-  stopSource();
-  buffer = null; track = null;
-  if (tr.bad) { reportTrack(tr, tr.bad); return; }
-  initAudio();
-  if (!actx) return;
-  const T = loadingTrack = { src: api(tr.url), ver: '', chunks: new Map(), bytes: new Map(), plan: [], gotChunks: 0, delta: 0, whole: false, spfCtx: 1, fill: null };
-  const stale = () => loadingTrack !== T;
-  try {
-    let m = null;
-    for (let n = 0; !m; n++) {
-      if (stale()) return;
-      try {
-        const r = await fetch(T.src + '?meta=1');
-        if (r.status === 404) throw Object.assign(new Error('missing'), { status: 404 });
-        // сервер прежней версии (минута во время выкладки) оглавления не знает и шлёт сам файл
-        if (r.ok) { if (/json/.test(r.headers.get('Content-Type') || '')) m = await r.json(); else { r.body && r.body.cancel(); throw new Error('old server'); } }
-        else throw new Error('http');
-      } catch (e) { if (e.status === 404 || n >= 5) throw e; await sleep(1500); }
-    }
-    if (stale()) return;
-    T.ver = m.ver; T.size = m.size;
-    if (!m.whole) {
-      T.spfCtx = m.spf * actx.sampleRate / m.sampleRate;
-      T.plan = m.plan.map(([from, to], k) => ({ k, from, to }));
-      T.duration = m.duration;
-      track = T;
-      // сразу тот кусок, который сейчас звучит в комнате: гость, вошедший посреди трека, начала не ждёт
-      const here = roomPlay.trackId !== trackId ? 0 : roomPlay.playing ? roomPlay.offset + (now() - roomPlay.startAt) / 1000 : roomPlay.offset;
-      await getChunk(chunkOfSample(Math.max(0, Math.min(here, m.duration - 1)) * actx.sampleRate));
-    } else {
-      const raw = await downloadWhole(T, x => { if (!stale()) ui.state.textContent = t('state.loading') + ' ' + Math.round(x * 100) + '%'; });
-      if (stale()) return;
-      const min = await lengthOf(new Blob([raw])) / 60;
-      if (stale()) return;
-      if (min > WHOLE_MAX_MIN) { reportTrack(tr, 'toolong'); return; }
-      const ab = await decodeAB(raw);
-      if (stale()) return;
-      T.whole = true; T.plan = [{ k: 0, from: 0, to: 0 }]; T.duration = ab.duration;
-      T.chunks.set(0, { k: 0, ab, start: 0 });
-      track = T;
-    }
-  } catch (e) {
-    if (!stale()) reportTrack(tr, e.status === 404 ? 'missing' : /http|fetch|network|missing|old server|load failed/i.test(e.message || '') ? 'network' : 'badformat');
-    return;
-  }
-  if (stale()) return;
-  buffer = { duration: T.duration };
-  setState('state.ready');
-  wsSend({ type: 'ready', trackId });
-}
-/* длина записи без расшифровки — чтобы не взяться за непосильную */
-function lengthOf(blob) {
-  return new Promise(res => {
-    const a = document.createElement('audio'), u = URL.createObjectURL(blob);
-    const end = v => { clearTimeout(tm); URL.revokeObjectURL(u); a.removeAttribute('src'); res(isFinite(v) ? v : 0); };
-    const tm = setTimeout(() => end(0), 4000);
-    a.preload = 'metadata'; a.onloadedmetadata = () => end(a.duration); a.onerror = () => end(0); a.src = u;
-  });
-}
-
-/* каждые 300 мс: подготовить следующий кусок, проверить конец и общие часы */
-setInterval(() => {
-  if (!playing || !buffer || !actx) return;
-  if (actx.state !== 'running') { musicBlocked = true; return; }
-  scheduleAhead();
-  pos = musicPos();
-  drift = pos - expectedPos() - outLatency();
-  if (pos >= buffer.duration - 0.05) { playing = false; setState('state.ended'); if (isMaster && ws && ws.readyState === 1) wsSend({ type: 'ended' }); }
-  // сильно разошлись (телефон уснул, вкладка была в фоне) — перезапуск с нужного места
-  if (playing && Math.abs(drift) > 0.25) { hardResyncs++; startAt(serverStartAt, serverOffset); }
-}, 300);
-
-/* полоса прокрутки и время */
-setInterval(() => {
-  var c = $('#tClock');
-  if (c) c.textContent = new Date().toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' });
-  if (!buffer || !buffer.duration) return;
-  const p = musicPos();
-  if (!seeking) ui.seek.value = Math.min(100, (p / buffer.duration) * 100);
-  ui.cur.textContent = fmt(Math.max(0, p));
-  ui.rem.textContent = '−' + fmt(Math.max(0, buffer.duration - p));
-}, 200);
-
-/* ---------------- 3. голос ---------------- */
-/* На айфоне громкость звукового элемента заблокирована Apple: ставишь 0,5,
-   читаешь — там снова 1. Поэтому ползунок голоса ни на что не влиял.
-   Проверяем это при запуске и на таких устройствах пускаем голос через
-   собственный регулятор громкости в Web Audio. */
-const VOLUME_LOCKED = (() => {
-  try { const a = document.createElement('audio'); a.volume = 0.5; return Math.abs(a.volume - 0.5) > 0.01; }
-  catch (e) { return false; }
-})();
-let voiceNode = null, remoteAn = null, voiceFallback = false, remoteLevel = 0, outLevel = 0, outAn = null;
-let voiceRoute = 'element', statsRemote = 0, statsSelf = 0, deafSince = 0, remoteStream = null;
-/* Голос собеседника ВСЕГДА начинает звучать обычным звуковым элементом — так
-   он слышен на любом устройстве. Рядом тот же поток слушает звуковой движок
-   (только слушает, наружу не звучит). Как только движок услышал живой звук,
-   голос переводится на его регулятор громкости: ползунок работает ровно,
-   а на айфоне — вообще только так. Если движок молчит — остаёмся на элементе
-   и голос не пропадает. А если мы уже на регуляторе и он оглох, хотя пакеты
-   идут и собеседник говорит, — возврат на элемент. */
-function lvl(an) {
-  const a = new Uint8Array(an.fftSize); an.getByteTimeDomainData(a);
-  let s = 0; for (let i = 0; i < a.length; i++) { const v = (a[i] - 128) / 128; s += v * v; }
-  return Math.sqrt(s / a.length);
-}
-function connectedNow() { return !!pc && (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed'); }
-let liveHits = 0, rxRate = 0, rxPrev = 0, rxPrevAt = 0;
-function probeVoice(stream) {
-  if (!vctx) ensureVoiceCtx();
-  if (!vctx || !voiceGain) return;
-  if (voiceNode && voiceNode.mediaStream === stream) return;
-  try {
-    if (voiceNode) voiceNode.disconnect();
-    voiceNode = vctx.createMediaStreamSource(stream);
-    remoteAn = vctx.createAnalyser(); remoteAn.fftSize = 512;
-    voiceNode.connect(remoteAn);           // только слушает: звук пока идёт элементом
-    voiceRoute = 'element'; liveHits = 0; deafSince = 0;
-    remoteAudio.muted = false; playRemote();
-    if (vctx.state !== 'running') vctx.resume().catch(() => { });
-  } catch (e) { voiceNode = null; remoteAn = null; voiceRoute = 'element'; remoteAudio.muted = false; }
-}
-function promoteVoice() {
-  if (!voiceNode || voiceRoute !== 'element' || voiceFallback) return;
-  try { voiceNode.connect(voiceGain); } catch (e) { return; }
-  voiceRoute = 'gain'; deafSince = 0;
-  remoteAudio.muted = true;                // элемент только «потребляет» поток
-}
-function useElementRoute(stuck) {
-  if (voiceNode && voiceRoute === 'gain') { try { voiceNode.disconnect(voiceGain); } catch (e) { } }
-  voiceRoute = 'element';
-  if (stuck) voiceFallback = true;
-  remoteAudio.muted = false;
-  playRemote();
-}
-setInterval(() => {
-  if (outAn) outLevel = lvl(outAn);
-  if (!remoteAn) return;
-  remoteLevel = lvl(remoteAn);
-  if (voiceRoute === 'element' && !voiceFallback) {
-    if (remoteLevel > 0.008 && ++liveHits >= 4) promoteVoice();
-  } else if (voiceRoute === 'gain') {
-    /* Оглох ли регулятор: пакеты идут (≥20 в секунду), собеседник говорит
-       (по его же сообщению или по статистике), а на входе движка тишина. */
-    const flowing = connectedNow() && rxRate >= 20;
-    const talking = peerSpeaking || statsRemote > 0.02;
-    if (flowing && talking && remoteLevel < 0.002) {
-      if (!deafSince) deafSince = performance.now();
-      else if (performance.now() - deafSince > 3000) useElementRoute(true);
-    } else deafSince = 0;
-  }
-}, 200);
-setInterval(() => { if (duckGain) applyDuck(); }, 300);
-/* уровни прямо из соединения: работают на любом телефоне, без звукового движка */
-setInterval(async () => {
-  if (!pc || pc.iceConnectionState === 'closed') return;
-  try {
-    const st = await pc.getStats();
-    st.forEach(r => {
-      if (r.kind !== 'audio') return;
-      if (r.type === 'inbound-rtp') {
-        if (typeof r.audioLevel === 'number') statsRemote = r.audioLevel;
-        if (typeof r.packetsReceived === 'number') {
-          const now = performance.now();
-          if (rxPrevAt && now > rxPrevAt) rxRate = Math.max(0, (r.packetsReceived - rxPrev) / ((now - rxPrevAt) / 1000));
-          rxPrev = r.packetsReceived; rxPrevAt = now;
-        }
-      }
-      if (r.type === 'media-source' && typeof r.audioLevel === 'number') statsSelf = r.audioLevel;
-    });
-  } catch (e) { }
-}, 400);
-/* Айфон не даёт звучать входящему голосу без касания пользователя.
-   Поэтому пробуем сразу, а если отказали — повторяем при первом же касании. */
-let remoteBlocked = false;
-function playRemote() {
-  const a = document.querySelector('#remoteAudio');
-  if (!a || !a.srcObject) return;
-  // на своём регуляторе элемент молчит, но играет: иначе Chrome не отдаёт звук
-  a.muted = voiceRoute === 'gain';
-  const p = a.play();
-  if (p && p.catch) p.then(() => { remoteBlocked = false; }).catch(() => { remoteBlocked = true; });
-}
-['touchend', 'click', 'keydown'].forEach(ev =>
-  document.addEventListener(ev, () => { if (remoteBlocked) playRemote(); }, { passive: true }));
-let pc = null, localStream = null, remoteAudio = $('#remoteAudio');
-let makingOffer = false, polite = true, isInitiator = false;
-let otherId = null, queuedSignals = [], gotRemote = false, stalled = 0;
-let pendingCandidates = [], iceSent = 0, iceGot = 0, iceDropped = 0;
-/* Номер звонка. Его назначает вызывающая сторона при каждой сборке соединения и
-   ставит на каждый сигнал. По нему отсекаются кандидаты и ответы от прошлой
-   сборки, а отвечающая сторона понимает, что собеседник собрал звонок заново. */
-let callId = null, peerAway = false;
-let badSince = 0, lastKick = 0, kicks = 0, lastRebuild = 0, rebuilds = 0, sockDrops = 0;
-/* Сообщения по сети приходят пачкой, и каждое обрабатывается само по себе.
-   Кандидат мог обогнать предложение — тогда браузер его отвергал, и связь
-   оставалась без единой пары адресов. Поэтому обрабатываем строго по очереди. */
-let signalChain = Promise.resolve();
-function enqueueSignal(m) {
-  signalChain = signalChain.then(() => onSignal(m)).catch(e => console.warn('сигнал', e));
-  return signalChain;
-}
-let micOn = true, headphones = false, micError = null, selfLevel = 0;
-/* Беззвучная дорожка-заглушка. Если микрофон не дали, соединение всё равно
-   строится с ней, а когда доступ появится — она просто заменяется настоящей,
-   без перезвона. Раньше без микрофона соединение собиралось кривым. */
-function silentTrack() {
-  try {
-    if (!actx) initAudio();
-    const dst = actx.createMediaStreamDestination();
-    const osc = actx.createOscillator(), g = actx.createGain();
-    g.gain.value = 0; osc.connect(g).connect(dst); osc.start();
-    return dst.stream.getAudioTracks()[0];
-  } catch (e) { return null; }
-}
-let selfSpeaking = false, peerSpeaking = false;
-let stats = { rtt: 0, loss: 0, jitter: 0 };
-
-/* Живая ли дорожка микрофона. После телефонного звонка, смены наушников или
-   захвата микрофона другим приложением дорожка «кончается» и дальше молчит,
-   хотя переключатель показывает «включён». */
-function micTrack() {
-  const tr = localStream && localStream.getAudioTracks()[0];
-  return tr && tr.readyState !== 'ended' ? tr : null;
-}
-
-/* Куда в звонке подставлять свою дорожку. Обычно это отправитель с дорожкой
-   (настоящей или заглушкой). Но если соединение собралось вовсе без неё, такого
-   отправителя нет — раньше микрофон в этом случае не попадал в звонок никогда:
-   один слышит, второго не слышно. Тогда берём сам аудиоканал и открываем его
-   в обе стороны. */
-function audioSender() {
-  if (!pc) return null;
-  const s = pc.getSenders().find(x => x.track && x.track.kind === 'audio');
-  if (s) return { sender: s, tr: null };
-  const tr = pc.getTransceivers
-    ? pc.getTransceivers().find(x => !x.stopped && x.receiver && x.receiver.track && x.receiver.track.kind === 'audio') : null;
-  return tr ? { sender: tr.sender, tr } : null;
-}
-async function putTrack(track) {
-  const a = audioSender();
-  if (!a) return;
-  await a.sender.replaceTrack(track);
-  if (a.tr && a.tr.direction !== 'sendrecv') {
-    try { a.tr.direction = 'sendrecv'; } catch (e) { }
-    if (!isInitiator) sendSignal({ needOffer: true });   // вызывающая сторона узнаёт об этом сама
-  }
-}
-
-let micMutedAt = 0, micBusy = false, micRetryAt = 0, micWait = 2000, micRestarts = 0;
-async function getMic() {
-  const constraints = {
-    audio: {
-      // в наушниках эхоподавление только вредит голосу, без него звук шире
-      // портит голос именно эхоподавление, поэтому в наушниках снимаем его
-      // и автогромкость, а подавление шума оставляем — оно полезно всегда
-      echoCancellation: !headphones,
-      noiseSuppression: true,
-      autoGainControl: !headphones,
-      channelCount: 1
-    }, video: false
-  };
-  const s = await navigator.mediaDevices.getUserMedia(constraints);
-  micError = null;
-  const track = s.getAudioTracks()[0];
-  if (!track) throw Object.assign(new Error('no audio track'), { name: 'NoTrack' });
-  track.enabled = micOn;
-  micMutedAt = track.muted ? Date.now() : 0;
-  track.onended = () => { if (localStream === s) checkMic(true); };
-  track.onmute = () => { if (localStream === s) micMutedAt = Date.now(); };
-  track.onunmute = () => { if (localStream === s) { micMutedAt = 0; micWait = 2000; } };
-  // дорожка в соединении уже есть (настоящая или беззвучная заглушка) — меняем её
-  if (pc) await putTrack(track);
-  if (localStream) localStream.getTracks().forEach(t => { t.onended = null; t.stop(); });
-  localStream = s;
-  watchLevel(s);
-  if (vctx && !vctxAfterMic) ensureVoiceCtx(true);
-  return s;
-}
-
-/* Проверка микрофона: дорожка кончилась или молчит дольше четырёх секунд —
-   берём микрофон заново и подставляем в идущий звонок, без перезвона. Попытки
-   редеют (2, 4, 8… до 30 секунд): пока идёт телефонный разговор, микрофон
-   всё равно не отдадут. */
-async function checkMic(atOnce) {
-  if (!wantRoom || micBusy || !localStream) return;    // микрофона не было вовсе — это отказ, а не потеря
-  const tr = localStream.getAudioTracks()[0];
-  const dead = !tr || tr.readyState === 'ended';
-  const mute = !!tr && tr.muted === true && micMutedAt > 0 && Date.now() - micMutedAt > 4000;
-  if (!dead && !mute) return;
-  if (!atOnce && Date.now() < micRetryAt) return;
-  micBusy = true;
-  let ok = false;
-  try { await getMic(); micRestarts++; const nt = micTrack(); ok = !!nt && nt.muted !== true; }
-  catch (e) { if (dead) micError = (e && e.name) || 'error'; }
-  finally { micBusy = false; micWait = ok ? 2000 : Math.min(30000, micWait * 2); micRetryAt = Date.now() + micWait; }
-}
-setInterval(() => { if (!document.hidden) checkMic(false); }, 2000);
-
-/* Первое предложение делает ровно один из двоих — тот, у кого меньше
-   идентификатор. Так не бывает встречных предложений, а значит и тупика.
-   Роль Мастера тут ни при чём: её можно передавать, не трогая связь.
-
-   Список участников — единственный источник правды о том, нужен ли звонок.
-   Собеседника нет — звонка нет. Собеседник тот же — звонок не трогаем, что бы
-   ни происходило с сокетами. Собеседник другой — звонок собирается заново.
-   Раньше звонок создавался только «если его ещё нет», а закрывался по любому
-   сообщению «кто-то ушёл»: после смены сети оба оставались в комнате без звонка,
-   и поднять его можно было только перезагрузкой страницы. */
-function syncPeer(peers) {
-  const other = peers.find(p => p.id !== selfId);
-  if (!other) {
-    /* Сервер только что перезапустился, и собеседник ещё не успел к нему вернуться.
-       Голос идёт напрямую и жив — не рвём, даём собеседнику двадцать секунд. */
-    if (restartAt && Date.now() - restartAt < 20000 && pc && connectedNow()) {
-      peerAway = true;
-      setTimeout(() => { if (restartAt && peerAway && Date.now() - restartAt >= 20000) { restartAt = 0; dropCall(); } }, 20100);
-      return;
-    }
-    if (otherId || pc) dropCall();
-    return;
-  }
-  restartAt = 0;
-  peerAway = !!other.away;
-  if (other.id !== otherId) { if (pc) closePeer(); otherId = other.id; }
-  isInitiator = selfId < otherId;
-  polite = !isInitiator;
-  if (!pc) makePeer();
-}
-
-/* закрыть соединение, оставив собеседника: за этим обычно следует сборка заново */
-function closePeer() {
-  if (pc) { try { pc.close(); } catch (e) { } }
-  pc = null; callId = null; queuedSignals = []; pendingCandidates = [];
-  if (voiceNode) { try { voiceNode.disconnect(); } catch (e) { } voiceNode = null; }
-  remoteAn = null; voiceRoute = 'element'; gotRemote = false; deafSince = 0; badSince = 0;
-}
-/* собеседника больше нет */
-function dropCall() {
-  closePeer();
-  remoteAudio.srcObject = null; remoteStream = null;
-  voiceFallback = false; statsRemote = 0; otherId = null; peerAway = false; kicks = 0;
-  peerSpeaking = false; applyDuck();
-}
-
-function flushSignals() {
-  const q = queuedSignals; queuedSignals = [];
-  for (const m of q) enqueueSignal(m);
-}
-
-const newCallId = () => Math.random().toString(36).slice(2, 10);
-/* сигнал звонка: с номером звонка и адресатом; при обрыве сокета ждёт в очереди */
-function sendSignal(data) {
-  if (callId) data.call = callId;
-  wsSend({ type: 'signal', to: otherId, data }, true);
-}
-
-function makePeer() {
-  pc = new RTCPeerConnection({ iceServers: cfg.iceServers, bundlePolicy: 'max-bundle' });
-  const mine = pc;
-  callId = isInitiator ? newCallId() : null;       // отвечающая сторона узнаёт номер из предложения
-  gotRemote = false; stalled = 0; pendingCandidates = []; iceSent = iceGot = iceDropped = 0;
-  rxPrev = 0; rxPrevAt = 0; rxRate = 0; liveHits = 0; badSince = 0;
-
-  /* Своя дорожка есть всегда: живой микрофон, а без него — беззвучная заглушка.
-     Нет и её (звуковой движок не поднялся) — вызывающая сторона всё равно
-     открывает аудиоканал в обе стороны, чтобы микрофон можно было подставить позже. */
-  const live = micTrack();
-  const myTrack = live || silentTrack();
-  if (myTrack) pc.addTrack(myTrack, live ? localStream : new MediaStream([myTrack]));
-  else if (isInitiator && pc.addTransceiver) { try { pc.addTransceiver('audio', { direction: 'sendrecv' }); } catch (e) { } }
-  if (localStream && !live) checkMic(true);        // микрофон был, но дорожка кончилась — берём заново
-
-  /* Приём голоса собеседника — так, как это сделано в веб-версии Телеграма:
-     поток в звуковой элемент, звук включён, playsinline, сразу play().
-     Дорожка сначала приходит «немой» и оживает, когда реально пошли пакеты;
-     в этот момент поток подключается к элементу заново и снова play() —
-     это обход известной ошибки Safari, когда собеседника не слышно,
-     хотя дорожка «живая» (отчёт WebKit 198545). К звуковому движку поток
-     подключаем только после установки соединения: если раньше, узел
-     навсегда выдаёт тишину. */
-  pc.ontrack = e => {
-    if (pc !== mine) return;
-    gotRemote = true;
-    const stream = e.streams[0] || new MediaStream([e.track]);
-    remoteStream = stream;
-    if (voiceNode && voiceRoute === 'gain') { try { voiceNode.disconnect(voiceGain); } catch (er) { } }
-    voiceRoute = 'element'; liveHits = 0; deafSince = 0;
-    remoteAudio.srcObject = stream;
-    remoteAudio.muted = false;
-    remoteAudio.setAttribute('playsinline', 'true');
-    remoteAudio.volume = Math.pow(+ui.voice.value / 100, 1.5);
-    playRemote();
-    e.track.onunmute = () => {
-      if (pc !== mine) return;
-      if (voiceRoute !== 'gain') { remoteAudio.srcObject = stream; remoteAudio.muted = false; }
-      playRemote();
-      if (connectedNow()) probeVoice(stream);
-    };
-    if (connectedNow()) probeVoice(stream);
-  };
-  pc.onicecandidate = e => {
-    if (pc !== mine || !e.candidate) return;
-    iceSent++;
-    sendSignal({ candidate: e.candidate });
-  };
-  pc.onnegotiationneeded = () => { if (pc === mine && isInitiator) offerNow(false); };   // отвечающая сторона предложений не шлёт
-  pc.oniceconnectionstatechange = () => {
-    if (pc !== mine) return;
-    const s = pc.iceConnectionState;
-    if (connectedNow()) {
-      badSince = 0; kicks = 0;
-      if (remoteStream && !voiceNode) probeVoice(remoteStream);
-      adaptBitrate(true);
-      return;
-    }
-    if ((s === 'failed' || s === 'disconnected') && !badSince) badSince = Date.now();
-    if (s === 'failed') { toast(t('toast.icefail')); kickCall(); }
-  };
-
-  flushSignals();
-
-  // ограничиваем голос: моно, немного, но стабильно
-  setTimeout(async () => {
-    if (!pc || pc !== mine) return;       // за полсекунды соединение могло закрыться
-    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'audio');
-    if (!sender) return;
-    const p = sender.getParameters();
-    p.encodings = [{ maxBitrate: 40000, networkPriority: 'high', priority: 'high' }];
-    try { await sender.setParameters(p); } catch (e) { }
-  }, 500);
-}
-
-/* Настройка кодека в описании соединения: встроенное восстановление потерянных
-   пакетов (FEC) — голос переживает потери до 10–20%; моно; умеренный битрейт.
-   Так делают в примерах webrtc.github.io/samples и во всех звонилках. */
-function tuneSdp(sdp) {
-  if (!sdp) return sdp;
-  const m = sdp.match(/a=rtpmap:(\d+) opus\/48000/i);
-  if (!m) return sdp;
-  const pt = m[1], extra = 'minptime=10;useinbandfec=1;stereo=0;sprop-stereo=0;maxaveragebitrate=32000;cbr=0;usedtx=0';
-  const re = new RegExp('a=fmtp:' + pt + ' ([^\\r\\n]*)');
-  if (re.test(sdp)) sdp = sdp.replace(re, (all, p) => 'a=fmtp:' + pt + ' ' + p.replace(/;?(useinbandfec|minptime|stereo|sprop-stereo|maxaveragebitrate|cbr|usedtx)=[^;]*/g, '').replace(/^;+|;+$/g, '') + (p.replace(/;?(useinbandfec|minptime|stereo|sprop-stereo|maxaveragebitrate|cbr|usedtx)=[^;]*/g, '').replace(/^;+|;+$/g, '') ? ';' : '') + extra);
-  else sdp = sdp.replace(new RegExp('(a=rtpmap:' + pt + ' opus\\/48000[^\\r\\n]*\\r?\\n)'), '$1a=fmtp:' + pt + ' ' + extra + '\r\n');
-  return sdp;
-}
-async function setLocalTuned(init) {
-  const d = init || await (pc.remoteDescription && pc.remoteDescription.type === 'offer' ? pc.createAnswer() : pc.createOffer());
-  d.sdp = tuneSdp(d.sdp);
-  await pc.setLocalDescription(d);
-}
-
-/* Пересборка звонка с нуля — когда перезапуск путей не помог. Собирает всегда
-   вызывающая сторона: номер звонка назначает она, а отвечающая, получив
-   предложение с новым номером, сама собирает своё соединение заново. Раньше
-   стороны договаривались о пересборке отдельным сообщением; если оно терялось,
-   новое предложение приходило в старое соединение, и звонок не поднимался. */
-function rebuildPeer() {
-  lastRebuild = Date.now(); rebuilds++;
-  closePeer();
-  voiceFallback = false;
-  if (otherId) makePeer();
-}
-function requestRebuild() {
-  // в долгой встрече пароли ретранслятора могли состариться — просим свежие
-  if (Date.now() - cfgAt > 30 * 60000) wsSend({ type: 'ice' });
-  if (isInitiator) rebuildPeer();
-  else { lastRebuild = Date.now(); sendSignal({ rebuild: true }); }
-}
-
-/* Голос важнее всего: при потерях и большой задержке снижаем свой битрейт,
-   при хорошей сети возвращаем. Музыка канал не занимает — она уже на устройстве. */
-let lastLost = 0, lastSent = 0, lowBitrate = false;
-async function adaptBitrate(reset) {
-  if (!pc) return;
-  if (reset) { lastLost = 0; lastSent = 0; return; }
-  try {
-    const st = await pc.getStats();
-    let lost = 0, sent = 0, rtt = 0;
-    st.forEach(r => {
-      if (r.type === 'remote-inbound-rtp' && r.kind === 'audio') { lost = r.packetsLost || 0; if (r.roundTripTime) rtt = r.roundTripTime; }
-      if (r.type === 'outbound-rtp' && r.kind === 'audio') sent = r.packetsSent || 0;
-    });
-    const dl = lost - lastLost, ds = sent - lastSent;
-    lastLost = lost; lastSent = sent;
-    if (ds < 20) return;
-    const lossPct = dl / ds * 100;
-    const bad = lossPct > 5 || rtt > 0.35, good = lossPct < 1 && rtt < 0.2;
-    if ((bad && !lowBitrate) || (good && lowBitrate)) {
-      lowBitrate = bad && !good;
-      rateScale = lowBitrate ? 0.4 : 1;      // голос важнее: загрузка музыки отходит в тень
-      const sender = pc.getSenders().find(x => x.track && x.track.kind === 'audio');
-      if (!sender) return;
-      const p = sender.getParameters(); if (!p.encodings || !p.encodings.length) p.encodings = [{}];
-      p.encodings[0].maxBitrate = lowBitrate ? 16000 : 40000;
-      try { await sender.setParameters(p); } catch (e) { }
-    }
-  } catch (e) { }
-}
-setInterval(() => adaptBitrate(false), 2000);
-
-/* Предложение соединения. restart — с перезапуском путей (новые адреса, тот же звонок). */
-async function offerNow(restart) {
-  if (!pc || !isInitiator || makingOffer) return;
-  const mine = pc;
-  try {
-    makingOffer = true;
-    const o = await mine.createOffer(restart ? { iceRestart: true } : undefined);
-    if (pc !== mine) return;
-    await setLocalTuned(o);
-    if (pc === mine) sendSignal({ description: pc.localDescription });
-  } catch (e) { console.warn('предложение', e); } finally { makingOffer = false; }
-}
-
-async function onSignal(m) {
-  const d = m.data || {};
-  if (m.from && otherId && m.from !== otherId) return;    // сигнал от прежнего собеседника или его призрака
-  if (!pc) { queuedSignals.push(m); if (queuedSignals.length > 40) queuedSignals.shift(); return; }
-  if (d.rebuild) {                                  // отвечающая сторона просит собрать звонок заново
-    if (isInitiator && Date.now() - lastRebuild > 3000) rebuildPeer();
-    return;
-  }
-  if (d.needOffer) { if (isInitiator) offerNow(true); return; }   // собеседник просит повторить
-  /* Номер звонка. Вызывающая сторона принимает только сигналы своей текущей
-     сборки. Отвечающая, увидев предложение с новым номером, собирает своё
-     соединение заново; всё остальное от чужой сборки пропускает мимо. */
-  if (d.call !== undefined) {
-    if (isInitiator) { if (d.call !== callId) return; }
-    else if (d.call !== callId) {
-      if (!(d.description && d.description.type === 'offer')) return;
-      if (callId !== null || (pc.remoteDescription && pc.remoteDescription.type)) { rebuilds++; closePeer(); makePeer(); }
-      callId = d.call;
-    }
-  }
-  const mine = pc;
-  try {
-    if (d.description) {
-      const type = d.description.type;
-      const collision = type === 'offer' && (makingOffer || pc.signalingState !== 'stable');
-      if (collision) {
-        if (!polite) return;                        // невежливая сторона своё предложение не бросает
-        try { await pc.setLocalDescription({ type: 'rollback' }); } catch (e) { }
-      }
-      if (type === 'answer' && pc.signalingState !== 'have-local-offer') return;   // ответ на предложение, которого уже нет
-      await pc.setRemoteDescription(d.description);
-      if (pc !== mine) return;
-      // описание есть — теперь придержанные кандидаты можно отдать браузеру
-      const held = pendingCandidates; pendingCandidates = [];
-      for (const c of held) {
-        try { await pc.addIceCandidate(c); iceGot++; } catch (e) { iceDropped++; }
-      }
-      if (type === 'offer') {
-        // канал без своей дорожки отвечал бы «только слушаю» — открываем в обе стороны
-        const a = audioSender();
-        if (a && a.tr && a.tr.direction !== 'sendrecv') { try { a.tr.direction = 'sendrecv'; } catch (e) { } }
-        await setLocalTuned();
-        if (pc === mine) sendSignal({ description: pc.localDescription });
-      }
-    } else if (d.candidate) {
-      if (!pc.remoteDescription || !pc.remoteDescription.type) { pendingCandidates.push(d.candidate); return; }
-      try { await pc.addIceCandidate(d.candidate); iceGot++; } catch (e) { iceDropped++; }
-    }
-  } catch (e) { console.warn('сигналинг', e); }
-}
-
-/* Подтолкнуть звонок: первые два раза — перезапуск путей, дальше — сборка заново */
-function kickCall() {
-  if (!pc || !otherId || connectedNow()) return;
-  if (!ws || ws.readyState !== 1) return;           // договариваться не через что — ждём сокет
-  lastKick = Date.now(); kicks++;
-  if (kicks > 2 && Date.now() - lastRebuild > 12000) { kicks = 0; requestRebuild(); return; }
-  if (isInitiator) offerNow(true);
-  else sendSignal({ needOffer: true });
-}
-
-/* Сторож звонка. Смотрит на одно — есть ли связь. Раньше он успокаивался, как
-   только приходила дорожка собеседника, а она приходит ещё до установки связи:
-   если связь потом не поднималась, никто ничего не перезапускал. И действовал
-   только с вызывающей стороны. Теперь: собеседник есть, а звонка нет — собрать;
-   связи нет дольше шести секунд — подтолкнуть, с любой стороны. */
-setInterval(() => {
-  if (!wantRoom || !otherId) { badSince = 0; return; }
-  if (!pc) { makePeer(); return; }
-  if (connectedNow()) { badSince = 0; kicks = 0; return; }
-  if (peerAway) { badSince = 0; return; }          // у собеседника нет связи с сервером: сигналы до него не дойдут
-  // соединение закрыто (браузер или система закрыли его сами) — подталкивать нечего, собираем заново
-  if (pc.signalingState === 'closed' || pc.iceConnectionState === 'closed') {
-    if (Date.now() - lastRebuild < 3000) return;
-    if (isInitiator) rebuildPeer();
-    else { lastRebuild = Date.now(); closePeer(); makePeer(); sendSignal({ rebuild: true }); }
-    return;
-  }
-  if (!badSince) badSince = Date.now();
-  if (Date.now() - badSince > 6000 && Date.now() - lastKick > 5000) kickCall();
-}, 1000);
-
-/* Звонок выглядит живым, а собеседника не слышно. Он говорит — об этом его
-   приложение сообщает по сокету, независимо от звонка, — а пакеты голоса к нам
-   не приходят. Четыре секунды такой тишины — звонок собирается заново.
-   Заодно: звуковой элемент встал на паузу (так бывает после телефонного звонка
-   и смены наушников) — запускаем снова. */
-let deafCall = 0;
-setInterval(() => {
-  if (!pc || !connectedNow()) { deafCall = 0; return; }
-  if (remoteAudio.srcObject && remoteAudio.paused && !remoteBlocked) playRemote();
-  if (!peerSpeaking || rxRate >= 5) { deafCall = 0; return; }
-  if (!deafCall) { deafCall = Date.now(); return; }
-  if (Date.now() - deafCall > 4000 && Date.now() - lastRebuild > 20000) { deafCall = 0; requestRebuild(); }
-}, 1000);
-
-/* определяем, что человек говорит — по своему микрофону, а не по чужому потоку */
-let levelTimer = null, levelSrc = null;
-function watchLevel(stream) {
-  initAudio();
-  if (levelTimer) clearInterval(levelTimer);
-  if (levelSrc) { try { levelSrc.disconnect(); } catch (e) { } }
-  const src = levelSrc = actx.createMediaStreamSource(stream);
-  const an = actx.createAnalyser();
-  an.fftSize = 512;
-  src.connect(an);
-  const data = new Uint8Array(an.fftSize);
-  let above = 0, below = 0;
-  levelTimer = setInterval(() => {
-    an.getByteTimeDomainData(data);
-    let sum = 0;
-    for (let i = 0; i < data.length; i++) { const v = (data[i] - 128) / 128; sum += v * v; }
-    const rms = Math.max(Math.sqrt(sum / data.length), statsSelf);
-    selfLevel = rms;
-    const loud = micOn && rms > 0.045;
-    if (loud) { above++; below = 0; } else { below++; above = 0; }
-    if (above === 2 && !selfSpeaking) setSelfSpeaking(true);
-    if (below === 12 && selfSpeaking) setSelfSpeaking(false);
-  }, 50);
-}
-
-function setSelfSpeaking(on) {
-  selfSpeaking = on;
-  if (ws && ws.readyState === 1) wsSend({ type: 'speaking', on });
-  applyDuck();
-}
-
-/* Насколько музыка отходит назад, когда кто-то говорит.
-   0.72 — это примерно четверть громкости долой: слышно, но не провал. */
-const DUCK = 0.72;
-
-/* приглушение: когда кто-то говорит, музыка отходит на шаг назад */
-function applyDuck() {
-  const theyTalk = peerSpeaking || statsRemote > 0.04 || remoteLevel > 0.04;
-  if (!duckGain) return;
-  const on = selfSpeaking || theyTalk;
-  duckGain.gain.setTargetAtTime(on ? DUCK : 1, actx.currentTime, on ? 0.06 : 0.25);
-  ui.duck.classList.toggle('on', on);
-}
-
 /* ---------------- связь с сервером ---------------- */
 let bootId = null, restartAt = 0, fullAt = 0, joined = false;
 const FULL_WAIT = 32000;
-let reconnectDelay = 500, wantRoom = false, reconnectTimer = null, sockDownAt = 0;
+let reconnectDelay = 500, wantRoom = false, reconnectTimer = null, sockDownAt = 0, sockDrops = 0;
 
 /* Бросить текущий сокет, не дожидаясь, пока он закроется сам: на мёртвой сети
    это тянется десятки секунд. */
@@ -1344,9 +306,9 @@ function connect() {
     if (ws !== sock) return;
     lastPong = Date.now();
     wsSend({ type: 'hello', key: clientKey, sid: pageId, room: roomId, style: roomStyle, name: localStorage.getItem('pyr-name') || t('name.guest'),
-      role: ownRooms.has(roomId) ? 'master' : 'guest',
+      role: ownRooms.has(roomId) ? 'master' : 'guest', mic: micOn && !micError,
       // сервер мог перезапуститься и забыть, что играло: Мастер напоминает
-      music: isMaster && currentTrack && buffer ? { trackId: currentTrack.id, offset: playing ? musicPos() : serverOffset, playing, at: now() } : undefined });
+      music: isMaster && currentTrack && buffer ? { trackId: currentTrack.id, offset: roomPos(), playing: roomPlay.playing, at: now() } : undefined });
     for (let i = 0; i < 8; i++) setTimeout(ping, i * 120);   // быстрая первичная настройка часов
   };
 
@@ -1370,38 +332,50 @@ function connect() {
           // сервер прежней версии настроек в приветствии не шлёт (так бывает минуту во время выкладки) — берём по-старому
           fetch(api('/api/config')).then(r => r.json()).then(j => { if (j && j.iceServers && !cfgAt) { cfg = j; cfgAt = Date.now(); } }).catch(() => { });
         }
-        if (fresh && pc) closePeer();
+        if (fresh) dropCalls();                          // номер новый: собеседники для нас и мы для них — новые люди
         selfId = m.selfId; masterId = m.masterId; tracks = m.tracks;
         if (m.state.style && m.state.style !== roomStyle) {
           roomStyle = m.state.style;
           if (document.body.classList.contains('in-room') && window.Scene.supported())
             if (!window.Scene.restyle(roomStyle)) { try { window.Scene.enter(roomStyle, $('#gl')); } catch (e) { noteError('3D: ' + e.message); } }
         }
+        roomMax = m.max || 2; afterMode = m.after || 'stop';
+        if (!diary) diaryOpen();
+        /* Двое говорят сразу, это и есть встреча. Третий и четвёртый входят с закрытым
+           микрофоном: разговор уже идёт, и чужой шум ему ни к чему. */
+        if (!micAsked && !isMasterOf(m) && m.peers.length > 2 && micOn) { setMicQuiet(false); lateMic = Date.now(); }
+        micAsked = true;
         renderTracks(); renderRole(m.peers);
         // история приходит целиком: без очистки она удваивалась при каждом возврате;
         // после перезапуска сервера она пуста — тогда оставляем свою
         if (m.chat.length || !restarted) { ui.chat.innerHTML = ''; m.chat.forEach(addChat); }
         // голос поднимаем ДО загрузки трека: иначе предложение собеседника
         // придёт, пока мы качаем файл, и потеряется
-        syncPeer(m.peers);
+        syncPeers(m.peers); renderPeople();
         // сигналы звонка, накопленные за время обрыва
         const q = outbox; outbox = [];
-        q.forEach(o => { if (o.type !== 'signal' || o.to === otherId) wsSend(o, true); });
-        if (!fresh) setTimeout(() => { if (pc && !connectedNow()) kickCall(); }, 800);
+        q.forEach(o => { if (o.type !== 'signal' || calls.has(o.to)) wsSend(o, true); });
+        if (!fresh) setTimeout(kickAll, 800);
+        if (selfSpeaking) wsSend({ type: 'speaking', on: true });   // за время обрыва сервер это забыл
+        // сервер перезапустился и таймер забыл — Мастер напоминает и о нём
+        if (restarted && isMaster && sleepAt > now() + 1000 && !m.timer) wsSend({ type: 'timer', minutes: (sleepAt - now()) / 60000 });
+        else setSleep(m.timer);
+        micSaid = null; tellMic();
         await syncMusic(m.state);
+        if (m.state.playing) diaryTrack(currentTrack && currentTrack.title);     // вошёл посреди трека
         break;
       }
 
       case 'peers':
         masterId = m.masterId;
         renderRole(m.peers);
-        syncPeer(m.peers);
+        syncPeers(m.peers); renderPeople();
         break;
 
       case 'peer-left':
-        // звонок закрываем, только если ушёл именно наш собеседник
-        if (m.id && m.id !== otherId) break;
-        restartAt = 0; dropCall();
+        restartAt = 0;
+        if (calls.has(m.id)) calls.get(m.id).drop();
+        renderPeople();
         break;
 
       case 'ice':
@@ -1416,7 +390,7 @@ function connect() {
           try { window.Scene.enter(roomStyle, $('#gl')); } catch (e) { noteError('3D: ' + e.message); }
         break;
 
-      case 'signal': enqueueSignal(m); break;
+      case 'signal': callSignal(m.from, m.data); break;
       case 'tracks': tracks = m.tracks; renderTracks(); break;
       case 'load':
         roomPlay = { trackId: m.trackId, playing: false, startAt: 0, offset: m.offset || 0 };
@@ -1427,17 +401,20 @@ function connect() {
         roomPlay = { trackId: m.trackId, playing: true, startAt: m.startAt, offset: m.offset };
         if (!buffer || currentTrack?.id !== m.trackId) await loadTrack(m.trackId);
         if (wantRoom) followRoom();
+        diaryTrack(currentTrack && currentTrack.title);
         break;
       case 'paused':
         roomPlay.playing = false; roomPlay.offset = m.offset;
         stopSource(); loadToken++; serverOffset = m.offset; pos = m.offset;
         if (buffer) setState(m.offset > 0.05 ? 'state.paused' : 'state.stopped');
         break;
+      case 'timer': setSleep(m.at, m.done); break;
+      case 'after': afterMode = m.mode; renderSleep(); if (sheetId === 'timer') timerSheet(); break;
       case 'wait-host': toast(t('toast.waithost')); break;
-      case 'speaking': if (!m.id || !otherId || m.id === otherId) { peerSpeaking = m.on; applyDuck(); } break;
+      case 'speaking': { const c = calls.get(m.id); if (c) { c.speaking = m.on; applyDuck(); renderPeople(); } break; }
       case 'chat': addChat(m.msg); break;
       case 'readyState': break;
-      /* В комнате уже двое. Часто второй — это я сам: открыл ссылку внутри
+      /* Мест нет. Часто лишний — это я сам: открыл ссылку внутри
          мессенджера, потом в Safari, а прежняя страница ещё числится. Её место
          освободится через полминуты — пробуем, и только потом отказываем. */
       case 'full':
@@ -1445,7 +422,7 @@ function connect() {
         if (Date.now() - fullAt > FULL_WAIT) leaveRoom('toast.full'); else reconnectDelay = 3000;
         break;
       case 'closed':                                            // Мастер вышел — гость тоже уходит сразу
-        leaveRoom(m.reason === 'elsewhere' ? 'toast.elsewhere' : 'toast.roomclosed'); break;
+        leaveRoom(m.reason === 'elsewhere' ? 'toast.elsewhere' : m.reason === 'kicked' ? 'toast.kicked' : 'toast.roomclosed'); break;
       case 'master-away': toast(t('toast.masteraway')); break;  // музыку сервер уже поставил на паузу
     }
   };
@@ -1500,7 +477,7 @@ function recover() {
   if (Date.now() - lastRecover < 800) return;
   lastRecover = Date.now();
   wakeAudio();
-  if (remoteAudio.srcObject) playRemote();
+  for (const c of calls.values()) c.play();
   if (!ws || ws.readyState > 1) reconnectNow();
   else if (ws.readyState === 1) {
     for (let i = 0; i < 4; i++) setTimeout(ping, i * 150);
@@ -1508,7 +485,7 @@ function recover() {
   }
   micWait = 2000; micRetryAt = 0; checkMic(false);
   keepAwake();
-  setTimeout(() => { if (pc && !connectedNow()) kickCall(); }, 2000);
+  setTimeout(kickAll, 2000);
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) recover(); });
 addEventListener('pageshow', recover);
@@ -1534,11 +511,14 @@ function hintText() {
   if (!wantRoom || !document.body.classList.contains('in-room')) return '';
   if (fullAt) return t('hint.full');
   if (sockDownAt && Date.now() - sockDownAt > 2500) return t(Date.now() - sockDownAt > 12000 ? 'state.waking' : 'state.lost');
-  if (remoteBlocked || musicBlocked) return t('hint.tap');
+  if (voiceBlocked() || musicBlocked) return t('hint.tap');
   if (joined && !masterId) return t('hint.nohost');
   if (micError && micOn) return t(navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'hint.nomic' : 'hint.badbrowser');        // микрофон хотят, а его нет; выключил сам — не напоминаем
-  if (otherId && peerAway) return t('hint.peeraway');
-  if (otherId && pc && !connectedNow() && badSince && Date.now() - badSince > 4000) return t('hint.voicewait');
+  if (lateMic && !micOn && Date.now() - lateMic < 20000) return t('hint.micoff');
+  const away = [...calls.values()].find(c => c.away);
+  if (away) return t('hint.peeraway', { name: away.name });
+  const bad = [...calls.values()].find(c => !c.up() && c.badSince && Date.now() - c.badSince > 4000);
+  if (bad) return t('hint.voicewait', { name: bad.name });
   return '';
 }
 setInterval(() => {
@@ -1548,9 +528,13 @@ setInterval(() => {
   const s = sheet && sheet.classList.contains('on') ? '' : hintText();   // поверх открытой панели не висит
   if (el.textContent !== s && s) el.textContent = s;
   el.classList.toggle('on', !!s);
-  el.classList.toggle('act', !!s && s === t('hint.nohost'));
+  el.classList.toggle('act', !!s && (s === t('hint.nohost') || s === t('hint.micoff')));
+  el.tabIndex = s ? 0 : -1;
 }, 500);
-document.querySelector('#hint').onclick = () => { if (joined && !masterId) wsSend({ type: 'take' }); };
+document.querySelector('#hint').onclick = () => {
+  if (joined && !masterId) wsSend({ type: 'take' });
+  else if (lateMic && !micOn) setMic(true);
+};
 
 /* ---------------- интерфейс ---------------- */
 /* Левая кнопка: медитации, демо и загрузки. Файлы, положенные в
@@ -1621,21 +605,26 @@ function closeLib() { $('#libSheet').classList.remove('on'); }
 $('#libSheet').onclick = e => { if (e.target === $('#libSheet')) closeLib(); };
 $('#libClose').onclick = closeLib;
 
+let people = [], roomMax = 4, micAsked = false, lateMic = 0;
+const isMasterOf = m => m.selfId === m.masterId;
 function renderRole(peers) {
+  people = peers;
+  diaryPeople(peers.filter(p => p.id !== selfId).map(p => p.name));
   isMaster = !!selfId && selfId === masterId;
   if (masterId) ownRooms.set(roomId, isMaster);        // роль могла перейти
   ui.rbRole.textContent = (isMaster ? t('role.master') : t('role.guest'))
-    + ' · ' + (peers.length > 1 ? t('peers.two') : t('peers.alone'));
+    + ' · ' + (peers.length > 1 ? t('people.n', { n: peers.length }) : t('peers.alone'));
   ui.rbDot.classList.toggle('solo', peers.length < 2);
   document.body.classList.toggle('guest', !isMaster);
   ui.seek.disabled = !isMaster;
-  ui.seek.disabled = !isMaster;
   ui.transfer.hidden = !(isMaster && peers.length > 1);
   ui.toRooms.hidden = !isMaster;
+  ui.invite.hidden = peers.length >= roomMax;
   requestAnimationFrame(fitBar);
 }
 
 function addChat(msg) {
+  diaryMsg(msg);
   const d = document.createElement('div');
   // своё сообщение узнаём по номеру участника, а не по имени: имена могут совпасть
   const mine = msg.id ? msg.id === selfId : msg.from === (localStorage.getItem('pyr-name') || '');
@@ -1669,7 +658,7 @@ ui.seek.addEventListener('input', () => { seeking = true; });
 ui.seek.addEventListener('change', () => {
   seeking = false;
   if (!isMaster || !buffer) return;
-  wsSend({ type: 'seek', offset: (ui.seek.value / 100) * buffer.duration });
+  moveTo((ui.seek.value / 100) * buffer.duration);
 });
 
 function needMaster() {
@@ -1679,26 +668,27 @@ function needMaster() {
 }
 /* Перемотка: если играет — двигаем и продолжаем, если стоит — просто
    переставляем метку, чтобы кнопка не заводила музыку исподтишка. */
-function jump(sec) {
-  if (needMaster() || !buffer) return;
-  const from = musicPos();
-  const to = Math.max(0, Math.min(buffer.duration - 0.2, from + sec));
-  if (playing) wsSend({ type: 'seek', offset: to });
-  else wsSend({ type: 'pause', offset: to });
+function moveTo(to) {
+  to = Math.max(0, Math.min(buffer.duration - 0.2, to));
+  if (!wsSend({ type: roomPlay.playing ? 'seek' : 'pause', offset: to })) return;
+  // второе нажатие может прийти раньше ответа сервера — считаем от нового места
+  roomPlay.offset = to; if (roomPlay.playing) roomPlay.startAt = now() + 250;
 }
+function jump(sec) { if (!needMaster() && buffer) moveTo(roomPos() + sec); }
 
 ui.play.onclick = () => {
   if (needMaster()) return;
-  if (playing) return;
+  if (roomPlay.playing) return;
   wsSend({ type: 'resume' });
 };
 ui.pause.onclick = () => {
-  if (needMaster() || !playing) return;
-  wsSend({ type: 'pause', offset: musicPos() });
+  if (needMaster() || !roomPlay.playing) return;
+  const at = roomPos();
+  if (wsSend({ type: 'pause', offset: at })) { roomPlay.playing = false; roomPlay.offset = at; }
 };
 ui.stop.onclick = () => {
   if (needMaster()) return;
-  wsSend({ type: 'pause', offset: 0 });
+  if (wsSend({ type: 'pause', offset: 0 })) { roomPlay.playing = false; roomPlay.offset = 0; }
 };
 ui.back15.onclick = () => jump(-15);
 ui.fwd15.onclick = () => jump(15);
@@ -1706,8 +696,8 @@ ui.fwd15.onclick = () => jump(15);
 /* кнопки гаснут, когда нажимать нечего */
 setInterval(() => {
   const can = isMaster && !!buffer;
-  ui.play.disabled = !can || playing;
-  ui.pause.disabled = !can || !playing;
+  ui.play.disabled = !can || roomPlay.playing;
+  ui.pause.disabled = !can || !roomPlay.playing;
   ui.stop.disabled = !can;
   ui.back15.disabled = !can;
   ui.fwd15.disabled = !can;
@@ -1726,21 +716,24 @@ ui.music.oninput = () => {
 };
 ui.voice.oninput = () => {
   const v = Math.pow(+ui.voice.value / 100, 1.5);
-  remoteAudio.volume = v;
+  for (const c of calls.values()) c.applyVolume();
   if (voiceGain) voiceGain.gain.value = v;
   $('#voiceVal').textContent = ui.voice.value;
 };
 
-async function setMic(on) {
-  if (on && (!localStream || micError)) {
-    try { await getMic(); } catch (e) { micError = (e && e.name) || 'error'; toast(t('toast.micdenied')); return; }
-  }
-  if (micOn === on && !micError) { $('#micOn').classList.toggle('on', micOn); $('#micOff').classList.toggle('on', !micOn); return; }
+function setMicQuiet(on) {
   micOn = on;
   if (localStream) localStream.getAudioTracks().forEach(x => (x.enabled = micOn));
-  $('#micOn').classList.toggle('on', micOn);
-  $('#micOff').classList.toggle('on', !micOn);
+  for (const [id, me] of [['#micOn', true], ['#micOff', false]]) { $(id).classList.toggle('on', me === micOn); $(id).setAttribute('aria-pressed', String(me === micOn)); }
   if (!micOn && selfSpeaking) setSelfSpeaking(false);
+  tellMic();
+}
+async function setMic(on) {
+  if (on && (!localStream || micError)) {
+    try { await getMic(); } catch (e) { micFail(e); toast(t('toast.micdenied')); return; }
+  }
+  if (micOn === on && !micError) { setMicQuiet(on); return; }
+  setMicQuiet(on); lateMic = 0;
   toast(micOn ? t('toast.micon') : t('toast.micoff'));
 }
 $('#micOn').onclick = () => setMic(true);
@@ -1762,6 +755,7 @@ document.addEventListener('click', e => {
 function renderMode() {
   ui.hpSpk.classList.toggle('on', !headphones);
   ui.hpHp.classList.toggle('on', headphones);
+  ui.hpSpk.setAttribute('aria-pressed', String(!headphones)); ui.hpHp.setAttribute('aria-pressed', String(headphones));
 }
 async function setMode(hp) {
   if (headphones === hp) return;
@@ -1773,8 +767,14 @@ async function setMode(hp) {
 ui.hpSpk.onclick = () => setMode(false);
 ui.hpHp.onclick = () => setMode(true);
 
-ui.lang.onchange = () => { lang = ui.lang.value; localStorage.setItem('pyr-lang', lang); applyLang(); };
+[ui.lang, $('#gateLang')].forEach(el => { el.onchange = () => { lang = el.value; localStorage.setItem('pyr-lang', lang); applyLang(); }; });
 
+/* Отказ сервера — на языке человека: сервер отвечает числом, слова подбираем здесь */
+function refusal(status, text) {
+  if (status === 413) return t('toast.uploadbig');
+  const key = status === 415 ? (/страниц/.test(text) ? 'badshort.html' : 'badshort.unknown') : { 400: /пуст/.test(text) ? 'badshort.empty' : 'up.link', 403: 'up.room', 429: 'up.busy', 507: 'up.space', 502: 'up.link' }[status];
+  return t('toast.uploadfail', { e: key ? t(key) : status });
+}
 $('#miFile').onclick = () => { closeDrops(); $('#upload').click(); };
 $('#miUrl').onclick = e => { e.stopPropagation(); $('#urlBox').classList.toggle('on'); $('#urlInput').focus(); };
 $('#urlGo').onclick = async () => {
@@ -1784,7 +784,7 @@ $('#urlGo').onclick = async () => {
   try {
     const r = await fetch(api('/api/fetch?url=' + encodeURIComponent(u)), { method: 'POST', headers: { 'X-Pyr-Key': clientKey, 'X-Pyr-Room': roomId } });
     const txt = await r.text();
-    if (!r.ok) return toast(t('toast.uploadfail', { e: txt }));
+    if (!r.ok) return toast(refusal(r.status, txt));
     const j = JSON.parse(txt);
     toast(t('toast.uploaded'));
     if (isMaster) wsSend({ type: 'select', trackId: j.id });
@@ -1796,24 +796,26 @@ $('#urlGo').onclick = async () => {
    гость уходит, когда Мастер закрыл комнату. */
 function leaveRoom(why) {
   const guest = !isMaster;
+  closeSheet();
+  ['#inviteBack', '#libSheet', '#stylePop', '#diagSheet'].forEach(id => $(id).classList.remove('on')); closeDrops();
   wantRoom = false; loadToken++; loadingTrack = null; loading = null; starting = null;
   roomPlay = { trackId: null, playing: false, startAt: 0, offset: 0 };
   stopSource();
   buffer = null; currentTrack = null; playing = false;
   track = null;
-  if (remoteAudio) { remoteAudio.pause(); remoteAudio.srcObject = null; }
+  dropCalls(); people = []; micAsked = false;
+  micTurn++;
   if (localStream) { localStream.getTracks().forEach(x => x.stop()); localStream = null; }
-  if (voiceNode) { try { voiceNode.disconnect(); } catch (e) { } voiceNode = null; }
-  remoteAn = null; voiceRoute = 'element'; voiceFallback = false; peerSpeaking = false; selfSpeaking = false;
-  if (pc) { try { pc.close(); } catch (e) { } pc = null; }
+  selfSpeaking = false; $('#people').textContent = ''; sleepAt = 0; afterMode = 'stop';
+  if (lateMic) { lateMic = 0; setMicQuiet(true); }        // закрывали за человека — за него и открываем; выключил сам — так и останется
   clearTimeout(reconnectTimer); reconnectTimer = null;
   dropSocket();
   outbox = []; sockDownAt = 0; lastPong = 0;
   if (actx) { try { actx.suspend(); } catch (e) { } }
-  analyser = null; gotRemote = false; otherId = null; queuedSignals = [];
-  callId = null; peerAway = false; badSince = 0; kicks = 0; remoteStream = null;
-  remoteBlocked = false; musicBlocked = false;
+  analyser = null; musicBlocked = false;
   selfId = null; masterId = null; isMaster = false;
+  lastState = ''; ui.state.textContent = '—'; ui.title.textContent = t('player.none'); ui.cur.textContent = ui.rem.textContent = '0:00'; ui.seek.value = 0;
+  serverOffset = pos = 0;
   joined = false; fullAt = 0; restartAt = 0; bootId = null;
   /* Гость, вышедший из чужой комнаты, дальше открывает свою. Раньше кнопка
      «войти» на главной возвращала его в комнату Мастера. */
@@ -1827,6 +829,7 @@ function leaveRoom(why) {
   showView('home');
   loadWeather();
   if (why) toast(t(why));
+  diaryClose(why !== 'toast.elsewhere' && why !== 'toast.kicked' && why !== 'toast.full');
 }
 ui.exit.onclick = () => {
   // Мастер выходит — сервер закрывает комнату и для гостя тоже.
@@ -1835,10 +838,9 @@ ui.exit.onclick = () => {
   leaveRoom();
 };
 
-ui.transfer.onclick = () => wsSend({ type: 'transfer' });
 $('#diagBtn').onclick = () => $('#diagSheet').classList.toggle('on');
 
-function inviteLink() { return webOrigin() + '/?room=' + encodeURIComponent(roomId); }
+function inviteLink() { return webOrigin() + '/?room=' + encodeURIComponent(roomId) + (lang === 'en' ? '' : '&lang=' + lang); }
 
 ui.invite.onclick = () => {
   const link = inviteLink(), text = t('invite.text', { link });
@@ -1866,7 +868,7 @@ $('#inviteBack').onclick = e => { if (e.target === $('#inviteBack')) $('#inviteB
 $('#chatSend').onclick = e => {
   e.stopPropagation();
   if (!ui.chatInput.value.trim()) return;
-  wsSend({ type: 'chat', text: ui.chatInput.value.trim() });
+  wsSend({ type: 'chat', text: ui.chatInput.value.trim() }, true);     // связь мигнула — сообщение дождётся её
   ui.chatInput.value = '';
 };
 ui.chatInput.addEventListener('keydown', e => {
@@ -1885,7 +887,7 @@ ui.upload.onchange = () => {
     if (e.lengthComputable) toast(t('toast.uploading', { p: Math.round(e.loaded / e.total * 100) }));
   };
   x.onload = () => {
-    if (x.status !== 200) return toast(t('toast.uploadfail', { e: x.responseText || x.status }));
+    if (x.status !== 200) return toast(refusal(x.status, x.responseText));
     let j; try { j = JSON.parse(x.responseText); } catch (e) { return toast(t('toast.oddanswer')); }
     toast(t('toast.uploaded'));
     if (isMaster) wsSend({ type: 'select', trackId: j.id });
@@ -1903,59 +905,44 @@ function sceneLine() {
   const s = window.Scene.stats();
   return t('diag.lost') + ' ' + s.lost + ', ' + t('diag.builds') + ' ' + s.builds + (s.frozen ? ', ' + t('diag.frozen') : '') + (s.gpu ? ' · ' + s.gpu : '');
 }
-let checkingSince = 0;
-function voiceVerdict() {
-  if (!pc) return '—';
-  const st = pc.iceConnectionState;
-  if (st === 'checking') { if (!checkingSince) checkingSince = Date.now(); }
-  else checkingSince = 0;
-  if (st === 'connected' || st === 'completed')
-    return remoteBlocked ? t('diag.v_tap') : t('diag.v_ok');
-  if (st === 'failed' || (checkingSince && Date.now() - checkingSince > 12000))
-    return !cfg.hasTurn ? t('diag.v_needturn') : (gotRemote ? t('diag.v_lostnet') : t('diag.v_failturn'));
+function voiceVerdict(c) {
+  if (c.up()) return c.blocked ? t('diag.v_tap') : t('diag.v_ok');
+  if (c.pc && (c.pc.iceConnectionState === 'failed' || (c.badSince && Date.now() - c.badSince > 12000)))
+    return !cfg.hasTurn ? t('diag.v_needturn') : (c.gotRemote ? t('diag.v_lostnet') : t('diag.v_failturn'));
   return t('diag.v_wait');
 }
-setInterval(async () => {
+/* строки о звонке с одним собеседником */
+function callRows(c) {
+  const many = calls.size > 1 ? c.name + ': ' : '';
+  return [
+    [many + t('diag.voice'), (c.pc ? c.pc.iceConnectionState : '—') + ', ' + t('diag.round') + ' ' + c.rtt + ' ms, ' + t('diag.jitter') + ' ' + c.jitter + ' ms, ' + t('diag.loss') + ' ' + c.loss + (c.codec ? ', ' + c.codec : '')],
+    [many + t('diag.verdict'), voiceVerdict(c)],
+    [many + t('diag.ice'), t('diag.sent') + ' ' + c.iceSent + ', ' + t('diag.got') + ' ' + c.iceGot + (c.iceDropped ? ', ' + t('diag.rejected') + ' ' + c.iceDropped : '') + (c.pending.length ? ', ' + t('diag.holding') + ' ' + c.pending.length : '')],
+    [many + t('diag.stream'), c.gotRemote ? (c.el.paused ? t('diag.streamsilent') : t('diag.streamplays')) : t('diag.streamnone')],
+    [many + t('diag.voicepath'), !c.gotRemote ? '—' : c.route === 'gain'
+      ? t('diag.vp_gain') + ': ' + t('diag.vp_in') + ' ' + Math.round(c.level * 300) + '%, ' + t('diag.vp_out') + ' ' + Math.round(outLevel * 300) + '%'
+      : t('diag.vp_el') + ', ' + t('diag.vp_net') + ' ' + Math.round(c.netLevel * 300) + '%']
+  ];
+}
+setInterval(() => {
   /* Панель считается, только пока открыта. Раньше она пересчитывалась каждую
      секунду всегда — вместе с проверкой трёхмерной графики, которая каждый раз
      заводила новый графический контекст и этим выбивала картинку комнаты. */
   const sheet = document.querySelector('#diagSheet');
   if (!sheet || !sheet.classList.contains('on')) return;
-  if (pc) {
-    try {
-      const s = await pc.getStats();
-      s.forEach(r => {
-        if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.currentRoundTripTime != null)
-          stats.rtt = Math.round(r.currentRoundTripTime * 1000);
-        if (r.type === 'inbound-rtp' && r.kind === 'audio') {
-          stats.jitter = Math.round((r.jitter || 0) * 1000);
-          stats.loss = r.packetsLost || 0;
-        }
-      });
-    } catch (e) { }
-  }
   const rows = [
     [t('diag.clock'), (clock.offset >= 0 ? '+' : '') + Math.round(clock.offset) + ' ms, ' + t('diag.round') + ' ' + clock.rtt + ' ms'],
     [t('diag.drift'), (drift * 1000).toFixed(1) + ' ms'],
     [t('diag.corr'), corrections + ', ' + t('diag.resets') + ' ' + hardResyncs],
-    [t('diag.voice'), pc ? (pc.iceConnectionState + ', ' + t('diag.round') + ' ' + stats.rtt + ' ms, ' + t('diag.jitter') + ' ' + stats.jitter + ' ms, ' + t('diag.loss') + ' ' + stats.loss) : t('diag.nopeer')],
+    ...(calls.size ? [...calls.values()].flatMap(callRows) : [[t('diag.voice'), t('diag.nopeer')]]),
     [t('diag.relay'), cfg.hasTurn ? t('diag.relayon') : t('diag.relayoff')],
-    [t('diag.verdict'), voiceVerdict()],
-    [t('diag.ice'), !pc ? '—' : (t('diag.sent') + ' ' + iceSent + ', ' + t('diag.got') + ' ' + iceGot
-        + (iceDropped ? ', ' + t('diag.rejected') + ' ' + iceDropped : '')
-        + (pendingCandidates.length ? ', ' + t('diag.holding') + ' ' + pendingCandidates.length : ''))],
-    [t('diag.stream'), !pc ? '—' : (gotRemote ? (remoteAudio.paused ? t('diag.streamsilent') : t('diag.streamplays')) : t('diag.streamnone'))],
-    [t('diag.me'), pc ? (isInitiator ? t('diag.calling') : t('diag.answering')) : '—'],
     [t('diag.aec'), headphones ? t('diag.aecoff') : t('diag.aecon')],
     [t('diag.mymic'), micError ? t('diag.mic_denied') : !localStream ? '—' : !micOn ? t('diag.mic_off') : t('diag.mic_level') + ' ' + Math.round(selfLevel * 300) + '%'],
     [t('diag.musicstate'), !buffer ? '—' : musicBlocked ? t('diag.m_blocked') : (!playing ? t('diag.m_paused') : t('diag.m_playing')) +
       (track && !track.whole && sched[0] ? ', ' + t('diag.chunk') + ' ' + (sched[sched.length - 1].k + 1) + '/' + track.plan.length : '') + ', ' + t('diag.stalls') + ' ' + stalls + (track && !track.whole && track.gotChunks < track.plan.length ? ', ' + t('diag.download') + ' ' + Math.round(track.gotChunks / track.plan.length * 100) + '%' : '')],
-    [t('diag.voicepath'), !gotRemote ? '—' : voiceRoute === 'gain'
-      ? t('diag.vp_gain') + ': ' + t('diag.vp_in') + ' ' + Math.round(remoteLevel * 300) + '%, ' + t('diag.vp_out') + ' ' + Math.round(outLevel * 300) + '%'
-      : t('diag.vp_el') + ', ' + t('diag.vp_net') + ' ' + Math.round(statsRemote * 300) + '%'],
     [t('diag.level'), Math.round(lastLevel * 100) + '%' + (window.Scene.supported() ? ', ' + window.Scene.fps() + ' fps' : '')],
     [t('diag.socket'), (ws && ws.readyState === 1 ? t('diag.sock_up') : t('diag.sock_down')) + ', ' + t('diag.sock_drops') + ' ' + sockDrops],
-    [t('diag.heal'), t('diag.rebuilds') + ' ' + rebuilds + ', ' + t('diag.micrestarts') + ' ' + micRestarts + ', ' + t('diag.awake') + ' ' + (wakeLock ? t('diag.yes') : t('diag.no'))],
+    [t('diag.heal'), t('diag.rebuilds') + ' ' + rebuildsTotal + ', ' + t('diag.micrestarts') + ' ' + micRestarts + ', ' + t('diag.awake') + ' ' + (wakeLock ? t('diag.yes') : t('diag.no'))],
     [t('diag.scene'), sceneLine()],
     [t('diag.errors'), errLog.length ? errLog.slice(-3).join(' · ') : '—']
   ];
@@ -2134,10 +1121,12 @@ ui.toRooms.onclick = () => {
 $('#stylePop').onclick = e => { if (e.target === $('#stylePop')) $('#stylePop').classList.remove('on'); };
 
 let pendingStyle = 'green';
+/* пока открыты ворота, страница под ними не нажимается и не читается вслух */
+function showGate(on) { $('#gate').classList.toggle('gone', !on); document.querySelector('.wrap').inert = on; }
 async function startRoom(style) {
   pendingStyle = style || pendingStyle || 'green';
   if (localStorage.getItem('pyr-name')) { await unlock(); enterRoom(pendingStyle); }
-  else { $('#gate').classList.remove('gone'); $('#name').focus(); }
+  else { showGate(true); $('#name').focus(); }
 }
 document.querySelectorAll('[data-style]').forEach(b => { b.onclick = () => startRoom(b.dataset.style); });
 $('#enterTop').onclick = () => startRoom('green');
@@ -2154,11 +1143,10 @@ async function unlock() {
      режим сам и может увести звук в разговорный динамик у уха. */
   try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) { }
   blessMusic();                       // разрешение музыкального элемента — сразу, в касании
-  try { const a = document.querySelector('#remoteAudio'); a.muted = true; a.play().catch(() => { }); } catch (e) { }
-  const name = $('#name').value.trim() || t('name.guest');
-  localStorage.setItem('pyr-name', name);
+  voiceEls().forEach(a => { try { a.muted = true; a.play().catch(() => { }); } catch (e) { } });
+  localStorage.setItem('pyr-name', $('#name').value.trim() || t('name.guest'));
   try { await getMic(); }
-  catch (e) { micError = (e && e.name) || 'error'; toast(t('gate.nomic')); }
+  catch (e) { micFail(e); toast(t('gate.nomic')); }
   initAudio();                        // если движок уже создан замером микрофона — ничего не делает
   try { await actx.resume(); } catch (e) { }
   if (musicGain) musicGain.gain.value = musicGainFor(+ui.music.value);
@@ -2168,8 +1156,9 @@ async function unlock() {
   // настройки связи (ретранслятор) теперь приходят в приветствии сервера, вместе с комнатой
 }
 
+$('#name').addEventListener('keydown', e => { if (e.key === 'Enter') $('#enter').click(); });
 $('#enter').onclick = async () => {
-  $('#gate').classList.add('gone');
+  showGate(false);
   await unlock();
   // выбор пирамиды всегда главнее: раньше застрявший в адресе номер комнаты
   // заставлял открывать гамму по умолчанию
@@ -2184,8 +1173,7 @@ if (invitedDirectly) pendingStyle = roomStyle;
 window.LANGS.forEach(l => {
   const o = document.createElement('option');
   o.value = l.code; o.textContent = l.name;
-  if (l.code === lang) o.selected = true;
-  ui.lang.appendChild(o);
+  $('#gateLang').appendChild(o.cloneNode(true)); ui.lang.appendChild(o);
 });
 $('#name').value = localStorage.getItem('pyr-name') || '';
 applyLang();
@@ -2197,29 +1185,37 @@ addEventListener('scroll', () => {
 }, { passive: true });
 loadWeather();
 // ворота в разметке спрятаны; показываем их только пришедшему по ссылке-приглашению
-$('#gate').classList.toggle('gone', !invitedDirectly);
+showGate(invitedDirectly);
 setInterval(renderToday, 60000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) renderToday(); });
 
 /* Окошко для самопроверки: только чтение состояния и отправка команды.
    Им пользуется автоматический тест, на работу приложения не влияет. */
+const peek = c => ({
+  id: c.id, name: c.name, iceState: c.pc ? c.pc.iceConnectionState : null, callId: c.callId, rebuilds: c.rebuilds, voiceRoute: c.route, voiceFallback: c.fallback,
+  remoteLevel: c.level, statsRemote: c.netLevel, rxRate: c.rxRate, gotRemote: c.gotRemote, hasVoiceNode: !!c.node, muted: c.el.muted, peerAway: c.away,
+  micOff: c.muted, speaking: c.speaking, volume: c.volume, codec: c.codec, concealed: c.concealed
+});
 window.__pyr = {
   state: () => ({
-    voiceGain: voiceGain ? voiceGain.gain.value : null,
-    voiceFallback, selfId, micOn, micError: micError || null, voiceRoute, selfLevel,
-    actxState: actx ? actx.state : null, vctxState: vctx ? vctx.state : null, ownVoiceCtx: !!vctx && vctx !== actx, muted: remoteAudio.muted, stalls,
+    // поля первого собеседника лежат и сверху: в комнате на двоих он единственный
+    ...(primary() ? peek(primary()) : { iceState: null, callId: null, remoteLevel: 0, statsRemote: 0, rxRate: 0, gotRemote: false, peerAway: false, voiceRoute: 'element' }),
+    otherId: primary() ? primary().id : null, calls: [...calls.values()].map(peek), rebuilds: rebuildsTotal,
+    voiceGain: voiceGain ? voiceGain.gain.value : null, fade: fadeGain ? fadeGain.gain.value : null, sleepAt, afterMode,
+    selfId, micOn, micError: micError || null, selfLevel, lang, people: people.length,
+    actxState: actx ? actx.state : null, vctxState: vctx ? vctx.state : null, ownVoiceCtx: !!vctx && vctx !== actx, stalls,
     musicPos: musicPos(), expected: playing ? expectedPos() : null,
     download: track && !track.whole ? Math.round(track.gotChunks / track.plan.length * 100) : 100, chunks: track && track.chunks ? track.chunks.size : 0, sched: sched.length,
     schedInfo: sched.map(x => ({ k: x.k, from: x.from, start: x.startCtx })), lastScore: track ? track.lastScore : null,
     sr: actx ? actx.sampleRate : null, playing, drift, hardResyncs, audioSession: navigator.audioSession ? navigator.audioSession.type : null,
-    remoteLevel, outLevel, statsRemote, hasVoiceNode: !!voiceNode, iceState: pc ? pc.iceConnectionState : null, gotRemote, otherId, masterId, isMaster,
+    outLevel, masterId, isMaster,
     view: document.querySelector('#viewRoom').classList.contains('on') ? 'room' : 'home',
-    callId, rebuilds, sockDrops, micRestarts, peerAway, rxRate, sockOpen: !!ws && ws.readyState === 1,
+    sockDrops, micRestarts, sockOpen: !!ws && ws.readyState === 1,
     micLive: !!micTrack(), awake: !!wakeLock, hint: hintText(), stateText: ui.state.textContent, chatCount: ui.chat.children.length,
     trackId: currentTrack ? currentTrack.id : null, loads: loadToken, musicLevel: lastLevel, roomId, role: ownRooms.has(roomId) ? 'master' : 'guest'
   }),
   send: m => { if (ws && ws.readyState === 1) wsSend(m); },
-  setPeerSpeaking: v => { peerSpeaking = v; },
+  setPeerSpeaking: v => { for (const c of calls.values()) c.speaking = v; },
   setMic: on => setMic(on),
   inviteLink: () => inviteLink(),
   closeSocket: () => { if (ws) ws.close(); },
@@ -2227,5 +1223,5 @@ window.__pyr = {
   freezeSocket: () => { if (ws) { ws.onmessage = null; ws.send = () => { }; } },
   killMic: () => { if (localStream) localStream.getAudioTracks().forEach(x => x.stop()); },   // дорожка «кончилась», как после звонка
   recover: () => recover(),
-  breakEngine: () => { if (voiceNode) voiceNode.disconnect(); }   // для проверки возврата на элемент
+  breakEngine: () => { for (const c of calls.values()) if (c.node) c.node.disconnect(); }   // для проверки возврата на элемент
 };

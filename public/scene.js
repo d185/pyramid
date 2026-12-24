@@ -14,7 +14,7 @@ window.Scene = (function () {
   var tgt = { x: 0, y: 0 }, smooth = { x: 0, y: 0 }, fps = 0, frames = 0, acc = 0;
   var lost = 0, builds = 0, canvasEl = null, off = null;
   var canDo = null, gpu = '';                 // проверка поддержки делается один раз
-  var lostAt = [], frozen = false, stillUrl = null, stillAt = 0, stillOn = false, shown = 0, ctxLost = false;
+  var lostAt = [], frozen = false, stillUrl = null, stillAt = 0, stillOn = false, shown = 0, firstAt = 0, ctxLost = false;
 
   function num(v, d) { return v === undefined || v === null ? d : v; }
   function hex(h) {
@@ -435,10 +435,10 @@ window.Scene = (function () {
     renderer.render(scene, camera);
     frames++; acc += dt;
     if (acc > 1) { fps = Math.round(frames / acc); frames = 0; acc = 0; }
-    shown++;
+    if (++shown === 1) firstAt = now || 0;
     if (stillOn && shown > 3) showStill(false);          // живая картинка вернулась — застывший кадр убираем
     // снимок на случай потери контекста: через секунду после сборки и потом раз в минуту
-    if (shown > 60 && (!stillAt || (now || 0) - stillAt > 60000)) keepStill(now || 0);
+    if (shown > 5 && (now || 0) - firstAt > 1000 && (!stillAt || (now || 0) - stillAt > 60000)) keepStill(now || 0);
   }
 
   /* Последний хороший кадр. Когда видеокарта отбирает контекст, холст чернеет до

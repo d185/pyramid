@@ -110,8 +110,10 @@ function browser(name, url, opts){
       r({getTracks:()=>[{stop(){},kind:'audio',enabled:true}],getAudioTracks:()=>[{stop(){},kind:'audio',enabled:true,real:true}]}) },30))}};
   w.RTCPeerConnection=fakeRTC(w,log);
   w.localStorage.setItem('pyr-name',name);      // имя — до загрузки страницы, как у живого человека
-  for(const f of ['i18n.js','day.js','scene.js','chunker.js','app.js']){
-    try{ w.eval(fs.readFileSync(D+f,'utf8')); }catch(e){ log.errs.push(f+': '+e.message); }
+  // последние четыре файла — одно целое (общие let/const), в браузере это делают теги script
+  const app=['music.js','voice.js','app.js','meeting.js'].map(f=>fs.readFileSync(D+f,'utf8')).join('\n;');
+  for(const [f,code] of [...['i18n.js','day.js','scene.js','chunker.js'].map(f=>[f,fs.readFileSync(D+f,'utf8')]),['app',app]]){
+    try{ w.eval(code); }catch(e){ log.errs.push(f+': '+e.message); }
   }
   w.localStorage.setItem('pyr-name',name);
   return {w,log,$:s=>w.document.querySelector(s),click(s){log.gesture=true;try{this.$(s).dispatchEvent(new w.MouseEvent('click',{bubbles:true}))}finally{setTimeout(()=>log.gesture=false,0)}}};
@@ -129,7 +131,7 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
   G.$('#gate').classList.add('gone'); G.click('#enter');
   await wait(1500);
 
-  ok('оба в одной комнате', M.$('#rbRole').textContent.includes('two')||M.$('#rbRole').textContent.includes('двое'), M.$('#rbRole').textContent);
+  ok('оба в одной комнате', M.$('#rbRole').textContent.includes('2'), M.$('#rbRole').textContent);
   ok('у гостя без микрофона соединение всё равно собралось', G.log.pcs.length>0 && G.log.pcs[0].senders.length===1 && G.log.pcs[0].senders[0].track.silent);
   ok('в описании соединения включено восстановление пакетов', M.log.pcs.some(p=>p.local&&/useinbandfec=1/.test(p.local.sdp)&&/maxaveragebitrate=32000/.test(p.local.sdp)));
   ok('у обоих голос соединился', M.log.pcs.some(p=>p.iceConnectionState==='connected') && G.log.pcs.some(p=>p.iceConnectionState==='connected'));

@@ -5,6 +5,7 @@
   middle   гость входит посреди длинного трека, Мастер перематывает далеко вперёд
   slow     медленная сеть: команда «играть» и «пауза» приходят, пока трек ещё грузится; обрыв сети посреди трека
   upload   загрузка m4a играет сама и видна только своей комнате
+  edges    двойные нажатия, обрыв в неудобный момент, таймер без связи, выход посреди запроса микрофона
   seat     место занято своей же прежней страницей: вход со второй попытки сам
 
   CHROME=... python3 test/fresh-look.py [набор ...]     (нужен ffmpeg)
@@ -32,16 +33,16 @@ def tone(path, sec, *a): subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'l
 srv = None
 def start():
     global srv
-    srv = subprocess.Popen(['node', 'server.js'], cwd=ROOT, env=dict(os.environ, PORT=str(PORT)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    srv = subprocess.Popen(['node', 'server.js'], cwd=ROOT, env=dict(os.environ, PORT=str(PORT), MAX_PEERS=os.environ.get('SEATS', '4')), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait(lambda: subprocess.run(['curl', '-sf', BASE + '/healthz'], capture_output=True).stdout == b'ok', 10)
 ARGS = ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--autoplay-policy=no-user-gesture-required', '--no-sandbox']
 # трёхмерную комнату проверяет scene-browser.py; здесь она только отнимала бы процессор у звука
 if os.environ.get('WITH_3D') != '1': ARGS.append('--disable-3d-apis')
 def ev(p, x, a=None): return p.evaluate(x, a)
 def S(p): return ev(p, 'window.__pyr.state()')
-def page(br, name, url, locale='ru-RU', ctx=None):
+def page(br, name, url, locale='ru-RU', ctx=None, lang='ru'):
     c = ctx or br.new_context(permissions=['microphone'], viewport={'width': 420, 'height': 860}, locale=locale)
-    if not ctx: c.add_init_script("localStorage.setItem('pyr-name', %s)" % json.dumps(name))
+    if not ctx: c.add_init_script("localStorage.setItem('pyr-name', %s); if (!localStorage.getItem('pyr-lang')) localStorage.setItem('pyr-lang', '%s')" % (json.dumps(name), lang))
     p = c.new_page()
     p.on('pageerror', lambda e: errs.append(name + ': ' + str(e)[:160]))
     p.on('console', lambda m: errs.append(name + ' [CSP]: ' + m.text[:160]) if 'Content Security' in m.text else None)
@@ -83,12 +84,11 @@ def t_guest(br):
     ev(M, "window.__pyr.send({ type: 'leave' })"); M.close(); time.sleep(.5)      # комнаты на сервере нет
     G = guest(br, room)
     ok('гость по ссылке раньше хозяина: он не Мастер', wait(lambda: 'озяин' in S(G)['hint'], 6) and not S(G)['isMaster'], S(G)['hint'])
-    ok('интерфейс гостя на языке его телефона', ev(G, 'document.documentElement.lang') == 'ru')
     M = page(br, 'Мастер', BASE + '/?room=' + room, ctx=ctx); M.click('#enter')
     ok('хозяин открыл свою ссылку — он Мастер, гость гостем', wait(lambda: S(M)['isMaster'] and S(G)['masterId'] == S(M)['selfId'] and not S(G)['isMaster'], 10))
     ok('звонок поднялся', wait(lambda: up(M) and up(G)))
     ok('подсказка у гостя пропала', wait(lambda: S(G)['hint'] == '', 5), S(G)['hint'])
-    G.click('#exitBtn'); wait(lambda: S(G)['view'] == 'home'); G.click('[data-style="gold"]')
+    G.click('#exitBtn'); wait(lambda: S(G)['view'] == 'home'); G.click('#sheetBody >> text=Готово'); G.click('[data-style="gold"]')
     ok('гость вышел и открыл свою комнату, а не вернулся в чужую', wait(lambda: S(G)['isMaster'], 8) and S(G)['roomId'] != room)
     ev(M, "document.querySelector('#transfer')")
     H = guest(br, room, 'Второй'); wait(lambda: up(H)); M.click('#transfer')
@@ -107,7 +107,7 @@ def t_middle(br):
     seek(M, 18); time.sleep(5); ok('перемотка назад и стык кусков', sounds(M) and sounds(G) and S(M)['hardResyncs'] == 0 and S(G)['hardResyncs'] == 0, 'рывков %d/%d' % (S(M)['hardResyncs'], S(G)['hardResyncs']))
     for i in range(6): seek(M, 100 + i * 90); time.sleep(.12)
     ok('шесть перемоток подряд — играет последнее место', wait(lambda: sounds(M) and sounds(G) and 549 < S(M)['musicPos'] < 570, 8), '%.0f' % S(M)['musicPos'])
-    seek(M, 899); ok('конец трека', wait(lambda: not S(M)['playing'] and not S(G)['playing'], 10))
+    seek(M, 899); ok('конец трека', wait(lambda: ev(M, 'lastState') == 'state.ended' and ev(G, 'lastState') == 'state.ended', 10))
     M.click('#play'); ok('после конца «играть» начинает сначала', wait(lambda: sounds(M) and S(M)['musicPos'] < 20, 8), '%.0f' % S(M)['musicPos'])
 
 def t_slow(br):
@@ -155,16 +155,43 @@ def t_seat(br):
     M = master(br); room = S(M)['roomId']; G = guest(br, room, 'Внутри мессенджера'); wait(lambda: up(G))
     ev(G, 'window.__pyr.freezeSocket(); reconnectNow = () => {}; connect = () => {}')      # страница заснула в мессенджере
     H = guest(br, room, 'В Safari')
-    ok('место ещё занято — подсказка вместо отказа', wait(lambda: 'уже двое' in S(H)['hint'], 5) and S(H)['view'] == 'room', S(H)['hint'])
+    ok('место ещё занято — подсказка вместо отказа', wait(lambda: 'нет мест' in S(H)['hint'], 5) and S(H)['view'] == 'room', S(H)['hint'])
     t0 = time.time(); ok('прежняя страница отпала — вошёл сам', wait(lambda: S(H)['selfId'] and up(H), 45), '%.0f с' % (time.time() - t0))
 
-ALL = {'restart': t_restart, 'guest': t_guest, 'middle': t_middle, 'slow': t_slow, 'upload': t_upload, 'seat': t_seat}
+def t_edges(br):
+    """мелкие неприятности: двойные нажатия, обрыв в неудобный момент, выход, пока телефон отдаёт микрофон"""
+    M = master(br); room = S(M)['roomId']; G = guest(br, room); wait(lambda: up(M) and up(G))
+    select(M, LONG_ID); wait(lambda: sounds(M) and sounds(G)); p0 = S(M)['musicPos']
+    ev(M, "ui.fwd15.onclick(); ui.fwd15.onclick()"); time.sleep(.2); ev(M, "ui.fwd15.onclick()")
+    ok('три быстрых «+15» — музыка впереди на 45 секунд и играет', wait(lambda: sounds(M) and sounds(G) and 43 < S(G)['musicPos'] - p0 < 52, 8), '%.0f с' % (S(G)['musicPos'] - p0))
+    M.click('#pause'); wait(lambda: not S(G)['playing']); ev(M, "ui.seek.value = 50; ui.seek.dispatchEvent(new Event('change'))"); time.sleep(1.5)
+    ok('ползунок на паузе только переставляет место', not S(M)['playing'] and not S(G)['playing'] and abs(S(G)['musicPos'] - 450) < 5, '%.0f' % S(G)['musicPos'])
+    M.click('#play'); wait(lambda: sounds(M) and sounds(G))
+    ev(G, 'window.__pyr.closeSocket()'); G.fill('#chatInput', 'в момент обрыва'); G.press('#chatInput', 'Enter')
+    ok('сообщение, посланное в момент обрыва, дошло', wait(lambda: 'в момент обрыва' in M.inner_text('#chat'), 8))
+    ev(G, "getMic = (g => async () => { micError = 'x'; tellMic(); return g(); })(getMic); window.__pyr.killMic()")
+    ok('микрофон вернулся — у собеседника нет пометки «выключен»', wait(lambda: S(G)['micLive'] and not S(G)['micError'] and not S(M)['calls'][0]['micOff'], 12))
+    ev(M, "window.__pyr.send({ type: 'timer', minutes: 0.05 })"); wait(lambda: S(G)['sleepAt'])
+    ev(G, 'window.__pyr.freezeSocket(); reconnectNow = () => {}'); peak = 0; e = time.time() + 6
+    while time.time() < e:
+        s = S(G)
+        if s['sleepAt'] and s['fade'] > peak and time.time() > e - 3: peak = s['fade'] if s['playing'] else peak
+        time.sleep(.05)
+    ok('таймер вышел, а связи нет — музыка всё равно встала и громче не стала', not S(G)['playing'] and peak < .3, 'громкость %.2f' % peak)
+    ev(M, "navigator.mediaDevices.getUserMedia = (g => (...a) => new Promise(r => setTimeout(r, 900)).then(() => { const p = g(...a); p.then(s => window.__late = s); return p; }))(navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)); setMode(true)")
+    time.sleep(.2); M.click('#exitBtn'); wait(lambda: ev(M, '!!window.__late'), 5); time.sleep(.3)
+    ok('вышел, пока телефон отдавал микрофон, — микрофон выключен', ev(M, "window.__late.getAudioTracks()[0].readyState === 'ended' && !localStream"))
+    ok('на пульте не осталось прошлого трека', ev(M, "ui.title.textContent === t('player.none') && +ui.seek.value === 0"))
+
+ALL = {'restart': t_restart, 'guest': t_guest, 'middle': t_middle, 'slow': t_slow, 'upload': t_upload, 'seat': t_seat, 'edges': t_edges}
 def main():
     tone(LONG, 900, '-b:a', '160k'); start()
     try:
         with sync_playwright() as pw:
             for n in sys.argv[1:] or ALL:
-                print('— ' + n); br = pw.chromium.launch(executable_path=os.environ.get('CHROME') or None, args=ARGS)
+                print('— ' + n)
+                if n == 'seat': os.environ['SEATS'] = '2'; srv.terminate(); srv.wait(); start()
+                br = pw.chromium.launch(executable_path=os.environ.get('CHROME') or None, args=ARGS)
                 try: ALL[n](br)
                 except Exception as e: ok(n + ': набор прошёл до конца', False, str(e)[:300])
                 br.close()

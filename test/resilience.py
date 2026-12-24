@@ -8,7 +8,7 @@
   — страницу перезагрузили: звонок поднимается сам;
   — вошёл без микрофона и без заглушки («только приём»), потом дал микрофон: его слышно;
   — Мастер пропал надолго и вернулся: музыка продолжается сама, голос возвращается;
-  — третий по той же ссылке получает отказ и никому не мешает;
+  — лишний по той же ссылке получает отказ и никому не мешает (здесь мест два);
   — гость вышел кнопкой и вошёл снова.
 
   CHROME=/usr/bin/google-chrome TRACKS_FROM=папка_с_mp3 python3 test/resilience.py
@@ -57,7 +57,7 @@ def main():
     for f in glob.glob(os.path.join(rw.FROM, '*.mp3')):
         dst = os.path.join(tdir, os.path.basename(f))
         if not os.path.exists(dst): shutil.copy(f, tdir); copied.append(dst)
-    env = dict(os.environ, PORT=str(rw.PORT), MASTER_GRACE_MS='6000', PEER_HOLD_MS=str(HOLD))
+    env = dict(os.environ, PORT=str(rw.PORT), MASTER_GRACE_MS='6000', PEER_HOLD_MS=str(HOLD), MAX_PEERS='2')
     srv = subprocess.Popen(['node', 'server.js'], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         if not wait(lambda: subprocess.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', BASE + '/'], capture_output=True).stdout == b'200', 15):
@@ -66,7 +66,7 @@ def main():
             tone = os.path.join(tempfile.gettempdir(), 'pyr-tone.wav'); rw.make_tone(tone)
             br = pw.chromium.launch(executable_path=os.environ.get('CHROME') or None, args=[
                 '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--use-file-for-fake-audio-capture=' + tone,
-                '--autoplay-policy=no-user-gesture-required', '--no-sandbox'])
+                '--autoplay-policy=no-user-gesture-required', '--no-sandbox'] + (['--disable-3d-apis'] if os.environ.get('NO3D') else []))
 
             # ================= 1. сеть сменилась молча: сокет-призрак =================
             c1, M, c2, G, room, both = rw.pair(br, tone)
@@ -107,7 +107,7 @@ def main():
             a1 = S(M); b1 = S(G)
             ok('сокет Мастера мигнул: он снова на связи и Мастер', a1['sockOpen'] and a1['isMaster'] and a1['selfId'] == a0['selfId'])
             ok('сокет Мастера мигнул: музыка у обоих не прерывалась', not stopped)
-            ok('сокет Мастера мигнул: звонок не оборвался и не пересобирался', not dropped and a1['callId'] == a0['callId'] and b1['rebuilds'] == b0['rebuilds'])
+            ok('сокет Мастера мигнул: звонок не оборвался и не пересобирался', not dropped and a1['callId'] == a0['callId'] and b1['rebuilds'] == b0['rebuilds'], '%s, звонок %s → %s, пересборок %s → %s' % ('обрыв' if dropped else 'связь держалась', a0['callId'], a1['callId'], b0['rebuilds'], b1['rebuilds']))
             ok('сокет Мастера мигнул: гость не получал «Мастер пропал»', S(G)['view'] == 'room' and S(G)['playing'])
 
             # ================= 3. микрофон «кончился» =================
@@ -120,7 +120,7 @@ def main():
             # ================= 4. соединение закрылось само =================
             for who, p in (('Мастера', M), ('гостя', G)):
                 r0 = S(M)['rebuilds'] + S(G)['rebuilds']
-                p.evaluate('pc.close()')                     # браузер закрыл соединение за спиной приложения
+                p.evaluate('primary().pc.close()')                     # браузер закрыл соединение за спиной приложения
                 ok('соединение у %s закрылось — звонок поднят заново' % who, both_connected(M, G, 25) and S(M)['rebuilds'] + S(G)['rebuilds'] > r0,
                    'Мастер %s / гость %s' % (S(M)['iceState'], S(G)['iceState']))
                 voice(M, G, 'после закрытия у ' + who)

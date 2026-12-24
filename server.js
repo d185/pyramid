@@ -124,10 +124,16 @@ function makeRoomFor(tag, size) {
   const inUse = new Set([...rooms.values()].map(r => r.state.trackId));
   let mine = list.filter(x => x.tag === tag).reduce((a, x) => a + x.size, 0);
   let all = list.reduce((a, x) => a + x.size, 0);
+  const drop = x => { try { fs.unlinkSync(path.join(UPLOAD_DIR, x.name)); all -= x.size; if (x.tag === tag) mine -= x.size; x.gone = true; } catch (e) { } };
   for (const x of list) {
     if (mine + size <= OWNER_QUOTA) break;
     if (x.tag !== tag || inUse.has('tracks/' + x.name)) continue;
-    try { fs.unlinkSync(path.join(UPLOAD_DIR, x.name)); mine -= x.size; all -= x.size; } catch (e) { }
+    drop(x);
+  }
+  // места нет на всех: уступают самые старые загрузки, чьи бы они ни были, но не моложе часа
+  for (const x of list) {
+    if (all + size <= TOTAL_QUOTA) break;
+    if (!x.gone && !inUse.has('tracks/' + x.name) && Date.now() - x.at > 3600e3) drop(x);
   }
   return mine + size <= OWNER_QUOTA && all + size <= TOTAL_QUOTA;
 }
@@ -139,6 +145,15 @@ function uploader(req) {
   if (!room || !key) return null;
   for (const p of room.peers.values()) if (p.key === key && p.ws) return { room, tag: ownerTag(key) };
   return null;
+}
+/* Недокачанные файлы тоже занимают диск: с одного устройства — одна загрузка
+   сразу, на весь сервер — шесть. */
+const incoming = new Set();
+function takeSlot(who, res) {
+  if (incoming.has(who.tag) || incoming.size >= 6) return false;
+  incoming.add(who.tag);
+  res.on('close', () => incoming.delete(who.tag));
+  return true;
 }
 const plain = (res, code, text) => {
   if (res.headersSent || res.destroyed) return;
@@ -173,7 +188,7 @@ try { fs.readdirSync(UPLOAD_DIR).filter(f => f.startsWith('.part-')).forEach(f =
 
 /* ---------- статика ---------- */
 const MIME = {
-  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.woff2': 'font/woff2', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.mp3': 'audio/mpeg', '.mpga': 'audio/mpeg', '.mp2': 'audio/mpeg',
@@ -299,8 +314,8 @@ function cors(req, res) {
 
 /* Правила для браузера: код — только наш, страницу нельзя вставить в чужую
    (иначе чужой сайт мог бы выманить нажатие на микрофон), тип файла не угадывать. */
-const CSP = ["default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob:", "media-src 'self' blob: mediastream:",
+const CSP = ["default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'", "img-src 'self' data: blob:", "media-src 'self' blob: mediastream:",
   "connect-src 'self' ws: wss: https://ipapi.co https://api.open-meteo.com", "object-src 'none'", "base-uri 'none'",
   "form-action 'self'", "frame-ancestors 'self'"].join('; ');
 
@@ -354,6 +369,7 @@ function handle(req, res) {
     const who = uploader(req);
     if (!who) { plain(res, 403, 'сначала войдите в комнату (или обновите страницу)'); return req.resume(); }
     if (+(req.headers['content-length'] || 0) > MAX_FILE) { plain(res, 413, 'файл больше 80 МБ'); return req.resume(); }
+    if (!takeSlot(who, res)) { plain(res, 429, 'предыдущий файл ещё загружается'); return req.resume(); }
     const { base, ext } = splitName(String(url.searchParams.get('name') || 'трек').slice(-90));
     const tmp = tmpName();
     let size = 0, tooBig = false;
@@ -369,7 +385,7 @@ function handle(req, res) {
     req.resume();
     const who = uploader(req);
     if (!who) return plain(res, 403, 'сначала войдите в комнату (или обновите страницу)');
-    if (who.room.fetching) return plain(res, 429, 'предыдущая ссылка ещё скачивается');
+    if (who.room.fetching || !takeSlot(who, res)) return plain(res, 429, 'предыдущая ссылка ещё скачивается');
     who.room.fetching = true;
     const tmp = tmpName();
     download(url.searchParams.get('url') || '', tmp, { max: MAX_FILE }).then(r => {
@@ -510,9 +526,10 @@ const BOOT = crypto.randomBytes(4).toString('hex');       // какой запу
 const wss = new WebSocketServer({ server, maxPayload: 128 * 1024 });
 const rooms = new Map();
 
-/* В комнате двое. Третий, открывший ту же ссылку, раньше ломал звонок обоим:
-   сигналы связи рассылались всем подряд. Теперь он получает вежливый отказ. */
-const MAX_PEERS = +process.env.MAX_PEERS || 2;
+/* Мастер и до трёх гостей. Каждый связан с каждым напрямую: у четверых это по три
+   голосовых потока на телефон, любой мобильный интернет это тянет. Больше — уже
+   нужен медиасервер. Лишний получает вежливый отказ. */
+const MAX_PEERS = +process.env.MAX_PEERS || 4;
 /* Сколько сервер держит место за участником, у которого пропал сокет. Сокет на
    телефоне рвётся постоянно — сменилась сеть, экран погас, пришло сообщение, — а
    голос идёт напрямую и от сокета не зависит. Раньше каждый такой обрыв выглядел
@@ -522,11 +539,18 @@ const HOLD = +process.env.PEER_HOLD_MS || 15000;
 /* Сколько тишины от участника считать потерей связи (он шлёт часы каждые 2 с) */
 const GHOST = +process.env.PEER_GHOST_MS || 10000;
 
+/* Кого Мастер убрал, помним и после того, как он закрыл комнату и открыл её снова
+   по той же ссылке. */
+const bans = new Map();
+function bansOf(id) {
+  if (!bans.has(id)) { if (bans.size > 5000) bans.delete(bans.keys().next().value); bans.set(id, new Set()); }
+  return bans.get(id);
+}
 function getRoom(id) {
   if (!rooms.has(id)) {
     rooms.set(id, {
       id, peers: new Map(), masterId: null, masterKey: '', masterLeftAt: 0,
-      owners: new Set(), emptyAt: Date.now(), fetching: false,
+      owners: new Set(), emptyAt: Date.now(), fetching: false, banned: bansOf(id), timer: null, sleepAt: 0, after: 'stop',
       state: { trackId: null, playing: false, paused: false, offset: 0, startAt: 0, firstReadyAt: 0, style: 'green' },
       chat: []
     });
@@ -543,7 +567,8 @@ function broadcast(room, obj, except) {
 
 function peersInfo(room) {
   return [...room.peers.entries()].map(([id, p]) => ({
-    id, name: p.name, role: id === room.masterId ? 'master' : 'guest', away: !p.ws
+    id, name: p.name, role: id === room.masterId ? 'master' : 'guest', away: !p.ws,
+    mic: p.mic !== false, speaking: !!p.speaking
   }));
 }
 
@@ -557,6 +582,7 @@ const GRACE = +process.env.MASTER_GRACE_MS || 300000;
    уходит на главную), потом соединения рвём, а комнату стираем. */
 function closeRoom(room, reason) {
   if (rooms.get(room.id) === room) rooms.delete(room.id);
+  clearTimeout(room.timer);
   broadcast(room, { type: 'closed', reason });
   const left = [...room.peers.values()];
   room.peers.clear();
@@ -576,6 +602,34 @@ function pauseRoom(room, auto) {
   st.playing = false; st.paused = true; st.startAt = 0; st.firstReadyAt = 0;
   st.autoPaused = !!auto && was;
   broadcast(room, { type: 'paused', offset: st.offset });
+}
+
+/* Таймер встречи: к назначенной минуте музыка плавно стихает у всех (это делают
+   страницы, по общим часам) и встаёт на паузу. Разговор продолжается. */
+function setTimer(room, minutes) {
+  clearTimeout(room.timer); room.timer = null;
+  room.sleepAt = minutes > 0 ? Date.now() + minutes * 60000 : 0;
+  if (room.sleepAt) room.timer = setTimeout(() => {
+    room.timer = null; room.sleepAt = 0;
+    room.state.autoPaused = false;                         // Мастер вернётся позже — музыка сама уже не начнётся
+    if (room.state.trackId && !room.state.paused) pauseRoom(room, false);      // и между треками тоже: следующий не заиграет
+    broadcast(room, { type: 'timer', at: 0, done: true });
+  }, minutes * 60000);
+  broadcast(room, { type: 'timer', at: room.sleepAt });
+}
+
+function selectTrack(room, id) {
+  const st = room.state;
+  Object.assign(st, { trackId: id, offset: 0, playing: false, paused: false, startAt: 0, firstReadyAt: 0, autoPaused: false });
+  for (const p of room.peers.values()) p.ready = null;
+  broadcast(room, { type: 'load', trackId: id, offset: 0 });
+}
+/* следующий трек из той же папки; после последнего — снова первый */
+function nextTrack(room) {
+  const all = listTracks(room).filter(x => !x.bad), cur = all.find(x => x.id === room.state.trackId);
+  if (!cur) return null;
+  const same = all.filter(x => x.group === cur.group);
+  return same[(same.indexOf(cur) + 1) % same.length].id;
 }
 
 /* Участник ушёл насовсем. Мастер пропал — ждём его возвращения GRACE, потом закрываем комнату */
@@ -626,12 +680,13 @@ function markAway(room, id) {
 const EMPTY_TTL = +process.env.EMPTY_ROOM_MS || 6 * 3600e3;
 setInterval(() => {
   const now = Date.now();
-  for (const room of [...rooms.values()]) if (!room.peers.size && now - room.emptyAt > EMPTY_TTL) rooms.delete(room.id);
+  for (const room of [...rooms.values()]) if (!room.peers.size && now - room.emptyAt > (room.state.trackId || room.chat.length ? EMPTY_TTL : 600e3)) { clearTimeout(room.timer); rooms.delete(room.id); }
   for (const room of rooms.values())
     for (const [id, p] of [...room.peers.entries()])
       if (p.ws && now - (p.seen || 0) > GHOST) { const w = p.ws; markAway(room, id); try { w.terminate(); } catch (e) { } }
 }, 2500);
 
+const READY_WAIT = 4000;
 function becomeMaster(room, id) {
   const p = room.peers.get(id);
   room.masterId = id; room.masterKey = p.key; room.masterLeftAt = 0;
@@ -645,10 +700,10 @@ function maybeStart(room) {
   if (!peers.length) return;
   const ready = peers.filter(p => p.ready === st.trackId);
   if (!ready.length) return;
-  // ждём всех, но не дольше 8 секунд: опоздавший подключится с нужного места
+  // ждём всех, но недолго: опоздавший сразу подключится с нужного места
   if (ready.length < peers.length) {
-    if (!st.firstReadyAt) { st.firstReadyAt = Date.now(); setTimeout(() => maybeStart(room), 8200); }
-    if (Date.now() - st.firstReadyAt < 8000) return;
+    if (!st.firstReadyAt) { st.firstReadyAt = Date.now(); setTimeout(() => maybeStart(room), READY_WAIT + 100); }
+    if (Date.now() - st.firstReadyAt < READY_WAIT) return;
   }
   st.firstReadyAt = 0;
   st.startAt = Date.now() + 500;      // запас на доставку команды
@@ -672,7 +727,9 @@ const STYLE_RE = /^[a-z]{1,16}$/;
 
 wss.on('connection', (ws, req) => {
   let room = null, selfId = null, tick = 0, burst = 0;
-  const ip = String(req.headers['cf-connecting-ip'] || (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress);
+  /* Адрес из заголовков пишет кто угодно; верим им, только когда перед нами площадка
+     Render — её входной узел (Cloudflare) этот заголовок ставит сам поверх чужого. */
+  const ip = String((process.env.RENDER && (req.headers['cf-connecting-ip'] || (req.headers['x-forwarded-for'] || '').split(',')[0].trim())) || req.socket.remoteAddress);
   // сокет, который не представился, держать незачем
   const mute = setTimeout(() => { if (!selfId) ws.terminate(); }, 15000);
 
@@ -711,7 +768,7 @@ wss.on('connection', (ws, req) => {
       if (id) {
         const p = r.peers.get(id), old = p.ws;
         clearTimeout(p.awayTimer); p.awayTimer = null;
-        p.ws = ws; p.seen = Date.now(); p.awaySince = 0; p.name = name; p.pending = true;
+        p.ws = ws; p.seen = Date.now(); p.awaySince = 0; p.name = name; p.mic = m.mic !== false; p.pending = true;
         if (old && old !== ws) { try { old.terminate(); } catch (e) { } }   // прежний сокет — призрак
         resumed = true;
       } else {
@@ -725,7 +782,8 @@ wss.on('connection', (ws, req) => {
           broadcast(r, { type: 'peer-left', id: pid });
           if (w) setTimeout(() => { try { w.close(); } catch (e) { } }, 200);
         }
-        /* 3. Комната на двоих, и оба места заняты */
+        if (key && r.banned.has(key)) { send(ws, { type: 'closed', reason: 'kicked' }); setTimeout(() => { try { ws.close(); } catch (e) { } }, 200); return; }
+        /* 3. Все места заняты */
         if (r.peers.size >= MAX_PEERS) {
           send(ws, { type: 'full' });
           setTimeout(() => { try { ws.close(); } catch (e) { } }, 200);
@@ -736,7 +794,7 @@ wss.on('connection', (ws, req) => {
            между телефонами перезапуска не замечает. */
         id = sid && key ? crypto.createHash('sha256').update(r.id + '|' + key + '|' + sid).digest('hex').slice(0, 12)
           : crypto.randomBytes(6).toString('hex');
-        r.peers.set(id, { ws, name, ready: null, speaking: false, key, sid, seen: Date.now(), awaySince: 0, awayTimer: null, pending: true });
+        r.peers.set(id, { ws, name, ready: null, speaking: false, mic: m.mic !== false, key, sid, seen: Date.now(), awaySince: 0, awayTimer: null, pending: true });
       }
       room = r; selfId = id;
 
@@ -775,7 +833,7 @@ wss.on('connection', (ws, req) => {
         send(ws, {
           type: 'welcome', selfId: myId, resumed, boot: BOOT, room: mine.id,
           masterId: mine.masterId, peers: peersInfo(mine),
-          state: mine.state, tracks: listTracks(mine), chat: mine.chat.slice(-50), serverTime: Date.now(),
+          state: mine.state, timer: mine.sleepAt, after: mine.after, max: MAX_PEERS, tracks: listTracks(mine), chat: mine.chat.slice(-50), serverTime: Date.now(),
           iceServers: ice, hasTurn: hasTurn(ice)
         });
         broadcast(mine, { type: 'peers', peers: peersInfo(mine), masterId: mine.masterId }, myId);
@@ -792,9 +850,38 @@ wss.on('connection', (ws, req) => {
     const st = room.state;
 
     switch (m.type) {
-      /* обмен SDP и кандидатами — сервер только пересылает */
-      case 'signal':
-        broadcast(room, { type: 'signal', from: selfId, data: m.data }, selfId);
+      /* обмен SDP и кандидатами — сервер только пересылает, и только адресату */
+      case 'signal': {
+        // страница прежней версии адресата не называет: вдвоём он и так один
+        const to = m.to ? room.peers.get(String(m.to)) : room.peers.size === 2 ? [...room.peers.values()].find(p => p !== meNow) : null;
+        if (to && to !== meNow && !to.pending) send(to.ws, { type: 'signal', from: selfId, data: m.data });
+        break;
+      }
+
+      case 'mic':
+        meNow.mic = !!m.on;
+        broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId });
+        break;
+
+      /* Мастер убирает лишнего: место освобождается, по этой ссылке он больше не войдёт */
+      case 'kick': {
+        const who = room.peers.get(String(m.id));
+        if (!isMaster || !who || who === meNow) return;
+        if (who.key) room.banned.add(who.key);
+        const w = who.ws; send(w, { type: 'closed', reason: 'kicked' });
+        dropPeer(room, String(m.id));
+        if (w) setTimeout(() => { try { w.close(); } catch (e) { } }, 200);
+        break;
+      }
+
+      case 'timer':
+        if (isMaster) setTimer(room, Math.max(0, Math.min(240, +m.minutes || 0)));
+        break;
+
+      case 'after':
+        if (!isMaster || !['stop', 'next', 'one'].includes(m.mode)) return;
+        room.after = m.mode;
+        broadcast(room, { type: 'after', mode: room.after });
         break;
 
       case 'style':
@@ -811,16 +898,15 @@ wss.on('connection', (ws, req) => {
 
       case 'select':
         if (!isMaster || !listTracks(room).some(x => x.id === m.trackId)) return;   // такого трека нет
-        st.autoPaused = false;
-        st.trackId = m.trackId; st.offset = 0; st.playing = false; st.paused = false; st.startAt = 0; st.firstReadyAt = 0;
-        for (const p of room.peers.values()) p.ready = null;
-        broadcast(room, { type: 'load', trackId: st.trackId, offset: 0 });
+        selectTrack(room, m.trackId);
         break;
 
       case 'ended':
         if (!isMaster) return;
         st.autoPaused = false;
+        if (!st.playing) return;                                               // второе «дослушали» подряд
         st.playing = false; st.paused = true; st.offset = 0; st.startAt = 0;   // дослушали: само не начнётся
+        if (room.after !== 'stop') selectTrack(room, room.after === 'one' ? st.trackId : nextTrack(room) || st.trackId);
         break;
 
       case 'ready': {
@@ -891,7 +977,7 @@ wss.on('connection', (ws, req) => {
 
       case 'transfer': {
         if (!isMaster) return;
-        const other = [...room.peers.keys()].find(id => id !== selfId);
+        const other = room.peers.has(m.id) && m.id !== selfId ? m.id : [...room.peers.keys()].find(id => id !== selfId && room.peers.get(id).ws);
         if (other) {
           becomeMaster(room, other);                    // вместе с ключом: иначе прежний Мастер забрал бы роль обратно
           broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId });

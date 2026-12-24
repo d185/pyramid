@@ -64,10 +64,13 @@ function parseM4a(b) {
     if (!n || n > 5e6 || (!fixed && stsz.at + 12 + n * 4 > stsz.end)) return null;
     const offs = new Float64Array(n), sizes = new Uint32Array(n), wide = co.type === 'co64';
     const runs = b.readUInt32BE(stsc.at + 4), groups = b.readUInt32BE(co.at + 4);
+    // числа в файле может написать кто угодно: таблицы не длиннее самого файла, номера групп только растут
+    if (stsc.at + 8 + runs * 12 > stsc.end || co.at + 8 + groups * (wide ? 8 : 4) > co.end) return null;
     let s = 0;
     for (let r = 0; r < runs && s < n; r++) {
       const first = b.readUInt32BE(stsc.at + 8 + r * 12), per = b.readUInt32BE(stsc.at + 12 + r * 12);
       const next = r + 1 < runs ? b.readUInt32BE(stsc.at + 8 + (r + 1) * 12) : groups + 1;
+      if (!per || first < 1 || next <= first || next > groups + 1) return null;
       for (let g = first; g < next && s < n; g++) {
         let o = wide ? Number(b.readBigUInt64BE(co.at + 8 + (g - 1) * 8)) : b.readUInt32BE(co.at + 8 + (g - 1) * 4);
         for (let k = 0; k < per && s < n; k++, s++) {

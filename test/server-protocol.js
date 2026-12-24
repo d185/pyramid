@@ -84,15 +84,43 @@ function client(room, key, sid, name, opts) {
     ok('призрак: старый сокет закрыт сервером', await G2.wait(() => G2.closed, 2000));
 
     /* ---- сигналы ходят между двумя ---- */
-    G3.send({ type: 'signal', data: { hi: 1 } });
+    G3.send({ type: 'signal', to: mid, data: { hi: 1 } });
     ok('сигнал гостя дошёл до Мастера', await M.wait(() => M.log.some(m => m.type === 'signal' && m.from === gid && m.data.hi === 1)));
 
-    /* ---- третий не входит ---- */
-    const T = client('r1', 'kT', 'sT', 'Третий');
-    ok('третьему — отказ «занято»', await T.wait(() => T.log.some(m => m.type === 'full')));
-    ok('третий не получил приветствия', !T.welcome);
-    ok('сокет третьего закрыт', await T.wait(() => T.closed, 2000));
-    ok('у двоих ничего не изменилось', M.last('peers').peers.length === 2);
+    G3.send({ type: 'signal', data: { old: 1 } });
+    ok('сигнал страницы прежней версии (без адресата) тоже дошёл', await M.wait(() => M.log.some(m => m.type === 'signal' && m.data.old === 1)));
+    /* ---- мест четыре, пятый не входит ---- */
+    const P3 = client('r1', 'k3', 's3', 'Третий'); await P3.wait(() => P3.welcome);
+    const P4 = client('r1', 'k4', 's4', 'Четвёртый', { hello: { mic: false } }); await P4.wait(() => P4.welcome);
+    ok('четверо в комнате, про закрытый микрофон известно всем', P4.welcome && P4.welcome.peers.length === 4 && await M.wait(() => (M.last('peers').peers.find(p => p.name === 'Четвёртый') || {}).mic === false));
+    const nS = M.log.length; P3.send({ type: 'signal', to: P4.welcome.selfId, data: { only: 4 } });
+    ok('сигнал приходит только тому, кому послан', await P4.wait(() => P4.log.some(m => m.type === 'signal' && m.data.only === 4)) && !M.log.slice(nS).some(m => m.type === 'signal'));
+    const T = client('r1', 'kT', 'sT', 'Пятый');
+    ok('пятому — отказ «занято»', await T.wait(() => T.log.some(m => m.type === 'full')));
+    ok('пятый не получил приветствия', !T.welcome);
+    ok('сокет пятого закрыт', await T.wait(() => T.closed, 2000));
+    ok('у четверых ничего не изменилось', M.last('peers').peers.length === 4);
+    /* ---- Мастер убирает участника; гость этого не может ---- */
+    P3.send({ type: 'kick', id: P4.welcome.selfId }); await sleep(150);
+    ok('гость никого убрать не может', !P4.closed);
+    M.send({ type: 'kick', id: P4.welcome.selfId });
+    ok('Мастер убрал участника', await P4.wait(() => P4.closed && P4.last('closed').reason === 'kicked') && await M.wait(() => M.last('peers').peers.length === 3));
+    const P4b = client('r1', 'k4', 's4-new', 'Четвёртый');
+    ok('убранный по той же ссылке не возвращается', await P4b.wait(() => P4b.closed && !P4b.welcome));
+    M.send({ type: 'kick', id: mid }); await sleep(100); ok('себя убрать нельзя', !M.closed);
+    /* ---- таймер и «что после трека» ---- */
+    P3.send({ type: 'timer', minutes: 1 }); await sleep(100); ok('гость таймер не ставит', !M.last('timer'));
+    M.send({ type: 'timer', minutes: 0.005 });
+    ok('таймер объявлен и сработал', await P3.wait(() => P3.log.some(m => m.type === 'timer' && m.at > Date.now() - 1000)) && await P3.wait(() => P3.last('timer').done));
+    M.send({ type: 'after', mode: 'ерунда' }); M.send({ type: 'after', mode: 'one' });
+    ok('повтор трека включён', await P3.wait(() => P3.last('after') && P3.last('after').mode === 'one'));
+    M.send({ type: 'select', trackId: TRK }); await M.wait(() => M.last('load'));
+    M.send({ type: 'ready', trackId: TRK }); P3.send({ type: 'ready', trackId: TRK }); G3.send({ type: 'ready', trackId: TRK }); await M.wait(() => M.last('play'));
+    const nE = M.log.length; M.send({ type: 'ended' }); M.send({ type: 'ended' }); await sleep(250);
+    ok('дослушали — трек поставлен снова, и только один раз', M.log.slice(nE).filter(m => m.type === 'load').length === 1);
+    M.send({ type: 'after', mode: 'stop' }); M.send({ type: 'pause', offset: 0 });
+    P3.send({ type: 'leave' }); await M.wait(() => M.last('peers').peers.length === 2);
+    P3.kill();
 
     /* ---- гость пропал совсем: «ушёл» приходит раньше списка и с номером ---- */
     const b3 = M.log.length;
@@ -217,6 +245,35 @@ function client(room, key, sid, name, opts) {
     const pl = await Ar.wait(() => Ar.last('play'));
     ok('после перезапуска музыка продолжается с того же места', pl && pl.offset > 20.5 && pl.offset < 25, pl && pl.offset);
     Ar.kill(); Br.kill();
+
+    /* ================= таймер и отлучка Мастера, запреты, частота ================= */
+    const m1 = client('tm', 'kX', 'sX', 'Мастер', { hello: { role: 'master' } }); await m1.wait(() => m1.welcome);
+    const g1 = client('tm', 'kY', 'sY', 'Гость', { hello: { role: 'guest' } }); await g1.wait(() => g1.welcome);
+    m1.send({ type: 'select', trackId: TRK }); await g1.wait(() => g1.last('load'));
+    m1.send({ type: 'ready', trackId: TRK }); g1.send({ type: 'ready', trackId: TRK }); await g1.wait(() => g1.last('play'));
+    m1.send({ type: 'timer', minutes: 0.025 }); await sleep(100); m1.kill();       // таймер сработает, пока Мастера нет
+    await g1.wait(() => (g1.last('timer') || {}).done, 3000);
+    const plays = g1.log.filter(m => m.type === 'play').length;
+    const m2 = client('tm', 'kX', 'sX', 'Мастер', { hello: { role: 'master' } }); await m2.wait(() => m2.welcome);
+    m2.send({ type: 'ready', trackId: TRK }); await sleep(900);
+    ok('таймер вышел без Мастера — его возвращение музыку не запускает', g1.log.filter(m => m.type === 'play').length === plays && m2.welcome.state.paused);
+    m2.send({ type: 'kick', id: g1.welcome.selfId }); await g1.wait(() => g1.closed); m2.send({ type: 'leave' }); await sleep(300);
+    const m3 = client('tm', 'kX', 'sX2', 'Мастер', { hello: { role: 'master' } }); await m3.wait(() => m3.welcome);
+    const g2 = client('tm', 'kY', 'sY2', 'Гость', { hello: { role: 'guest' } });
+    ok('убранный не войдёт и в заново открытую комнату', await g2.wait(() => g2.closed && !g2.welcome)); m3.kill();
+
+    /* ================= файл с испорченными таблицами не вешает сервер ================= */
+    const box = (t, ...c) => { const d = Buffer.concat(c.map(x => Buffer.isBuffer(x) ? x : Buffer.from(x))); const h = Buffer.alloc(8); h.writeUInt32BE(d.length + 8); h.write(t, 4, 'latin1'); return Buffer.concat([h, d]); };
+    const u32 = (...n) => { const b = Buffer.alloc(n.length * 4); n.forEach((x, i) => b.writeUInt32BE(x, i * 4)); return b; };
+    const esds = box('esds', u32(0), [3, 22, 0, 0, 0, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x12, 0x10]);
+    const RUNS = 60000, sc = Buffer.alloc(8 + RUNS * 12); sc.writeUInt32BE(RUNS, 4);
+    for (let i = 0; i < RUNS; i++) sc.writeUInt32BE(i % 2 ? 100000 : 1, 8 + i * 12);        // номера скачут, кадров в группе ноль
+    const evil = Buffer.concat([box('ftyp', 'M4A '), box('moov', box('trak', box('mdia', box('hdlr', u32(0, 0), 'soun', Buffer.alloc(12)),
+      box('minf', box('stbl', box('stsd', u32(0, 1), box('mp4a', Buffer.alloc(28), esds)), box('stsz', u32(0, 100, 1000)), box('stsc', sc), box('stco', u32(0, 100000), Buffer.alloc(400000)))))))]);
+    const bad = path.join(ROOT, 'tracks', 'meditations', 'Protocol Evil.m4a'); fs.writeFileSync(bad, evil);
+    const t9 = Date.now(); const ans = await fetch(HTTP + '/tracks/tracks/meditations/' + encodeURIComponent('Protocol Evil.m4a') + '?meta=1').then(r => r.text());
+    fs.rmSync(bad, { force: true });
+    ok('m4a с испорченными таблицами разбирается мгновенно', Date.now() - t9 < 800, (Date.now() - t9) + ' мс');
 
     /* ================= куски и сжатие ================= */
     const U = HTTP + '/tracks/' + TRK.split('/').map(encodeURIComponent).join('/');

@@ -2,11 +2,19 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Pyramid</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%231F7A57'/%3E%3Cstop offset='1' stop-color='%23052418'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M32 4 60 58H4z' fill='url(%23g)'/%3E%3Cpath d='M32 4C29 22 36 36 30 58' stroke='%23E3C878' stroke-width='2.4' fill='none'/%3E%3C/svg%3E">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@300;400;600&family=Golos+Text:wght@400;500;600&display=swap" rel="stylesheet">
+<meta name="theme-color" content="#04170F">
+<link rel="preload" href="fonts/golos-latin.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+/* шрифты лежат у нас: внешний сервис грузил страницу медленнее и открывается не из каждой сети */
+@font-face{font-family:"Golos Text";font-weight:400 700;font-display:swap;src:url(fonts/golos-latin.woff2) format("woff2");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:"Cormorant Garamond";font-weight:400;font-display:swap;src:url(fonts/cormorant-latin-400.woff2) format("woff2");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:"Cormorant Garamond";font-weight:400;font-style:italic;font-display:swap;src:url(fonts/cormorant-latin-400i.woff2) format("woff2");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:"Golos Text";font-weight:400 700;font-display:swap;src:url(fonts/golos-cyrillic.woff2) format("woff2");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:"Cormorant Garamond";font-weight:400;font-display:swap;src:url(fonts/cormorant-cyrillic-400.woff2) format("woff2");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
+@font-face{font-family:"Cormorant Garamond";font-weight:400;font-style:italic;font-display:swap;src:url(fonts/cormorant-cyrillic-400i.woff2) format("woff2");unicode-range:U+0301,U+0400-045F,U+0490-0491,U+04B0-04B1,U+2116}
 :root{
   --jade:#5FD7AE;--gold-100:#F6E7B8;--gold-300:#E3C878;--gold-500:#C0982F;--gold-700:#7E6115;
   --ink:#3A3222;--serif:"Cormorant Garamond",Georgia,serif;--sans:"Golos Text",Arial,sans-serif;
@@ -24,7 +32,7 @@ button,input,select{font:inherit;color:inherit}
 
 .gate{position:fixed;inset:0;z-index:50;display:grid;place-items:center;padding:20px;
   background:rgba(3,14,9,.96);backdrop-filter:blur(10px);transition:opacity .5s}
-.gate.gone{opacity:0;pointer-events:none}
+.gate.gone{opacity:0;pointer-events:none;visibility:hidden;transition:opacity .5s,visibility 0s .5s}
 .gate .card{width:min(420px,100%);text-align:center;background:none;border:none;padding:0;margin:0}
 .gate h1{font-size:44px;letter-spacing:.06em}
 .gate p{color:#9CBBAD;font-size:14.5px;margin:10px 0 22px}
@@ -599,6 +607,127 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
 /* испорченный файл в фонотеке */
 .ls-body .mi.broken{opacity:.55;cursor:not-allowed}
 .ls-body .mi.broken small{display:block;font-size:11px;color:#F0A27A;margin-top:2px}
+/* ---------- кто в комнате ---------- */
+.room-head{position:fixed;top:calc(63px + env(safe-area-inset-top,0px));left:0;right:0;z-index:5;display:flex;flex-direction:column;
+  align-items:center;gap:7px;pointer-events:none}
+.rb-role{position:static;transform:none;color:#CFE6DB;background:rgba(4,18,12,.62);padding:3px 11px;border-radius:99px}
+.people{display:flex;justify-content:center;gap:6px;padding:0 10px;max-width:min(520px,100%);pointer-events:auto}
+.people:empty{display:none}
+.person{display:inline-flex;align-items:center;gap:7px;height:32px;padding:0 13px 0 5px;border-radius:99px;cursor:pointer;
+  border:1px solid rgba(255,255,255,.2);background:rgba(6,22,15,.66);color:#EAF4EE;font-size:13px;min-width:0;flex:0 1 auto;backdrop-filter:blur(10px)}
+.person:hover{border-color:var(--gold-300)}
+.person .ava{position:relative;width:23px;height:23px;border-radius:50%;flex:none;display:grid;place-items:center;font-size:11.5px;font-weight:600;
+  background:linear-gradient(140deg,var(--jade),#1E8A67);color:#05261B;transition:box-shadow .15s}
+.person.master .ava{background:linear-gradient(140deg,var(--gold-100),var(--gold-500));color:#241A06}
+.person .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.person .st{color:#9CBBAD;font-size:11.5px;white-space:nowrap}
+.person .st:empty{display:none}
+/* гостей несколько — вместо слов красная точка на кружке: закрыт микрофон */
+.person.mute .ava::after{content:"";position:absolute;right:-3px;bottom:-2px;width:10px;height:10px;border-radius:50%;background:#E0604D;border:2px solid #0A2219}
+.person + .person .st,.person:has(+ .person) .st{display:none}
+.person.talk .ava{box-shadow:0 0 0 3px rgba(95,215,174,.55),0 0 14px rgba(95,215,174,.8)}
+.person.wait .ava,.person.away .ava{background:rgba(255,255,255,.22);color:#DCEAE1}
+#micOn.talk{box-shadow:0 0 0 2px rgba(95,215,174,.45),0 0 12px rgba(95,215,174,.65)}
+
+.cs-line{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.cs-sleep{font-size:11px;color:var(--gold-300);white-space:nowrap}
+.db.clock{flex:none;width:42px;padding:0}
+.db.clock svg{width:17px;height:17px;color:var(--gold-300)}
+.db.clock.on{background:rgba(224,200,120,.2);border-color:var(--gold-300)}
+
+/* ---------- шторка ---------- */
+.sheet-back{z-index:46}
+#sheetBack .note{margin:6px 0 14px}
+.picks{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 18px}
+.pick{min-height:42px;padding:8px 16px;border-radius:99px;cursor:pointer;font-size:14px;
+  border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.05);color:#EAF4EE}
+.pick:hover{border-color:var(--gold-300)}
+.pick[aria-pressed="true"]{background:linear-gradient(140deg,var(--gold-300),var(--gold-500));border-color:transparent;color:#241A06;font-weight:600}
+.lbl{display:block;font-size:13px;color:#A9C4B8;margin-bottom:8px}
+#sheetBody input[type=range]{width:100%;height:30px;accent-color:var(--jade);margin:0 0 14px}
+.opt.danger{border-color:rgba(255,150,130,.4);color:#F6CFC5}
+.dia{font-size:14px;line-height:1.5;color:#DCEAE1;display:grid;gap:10px;margin:8px 0 14px;max-height:38vh;overflow:auto}
+.dia b{display:block;font-weight:500;font-size:12px;color:var(--gold-300)}
+.sheet{max-height:92vh;max-height:92dvh;overflow:auto}
+.opt{font-family:inherit}
+
+.gate .card{position:relative}
+.gate .lang{margin:0 auto 26px;display:block}
+#hint{font-family:inherit;border-width:1px;visibility:hidden}
+#hint.on{visibility:visible}
+
+/* ---------- размеры под палец и под глаз ---------- */
+.console{width:min(340px,calc(100vw - 20px));padding:14px}
+.cs-title{font-size:15px}
+.cs-state{font-size:12px}
+.cs-time{font-size:12px}
+.db{height:40px;font-size:13px;border-radius:10px}
+.cb{height:42px;min-width:44px;font-size:12.5px}
+.cb svg{width:16px;height:16px}
+.cb.big{width:48px;height:48px;min-width:48px}
+.cb.big svg{width:19px;height:19px}
+.vb{height:40px;font-size:13px}
+.vb svg{width:18px;height:18px}
+.mic-seg button{height:36px}
+.mic-seg button svg{width:18px;height:18px}
+#seek{height:26px;margin:5px 0 0}
+.pop{width:190px;padding:12px 14px}
+.pop input{height:28px}
+.bub{font-size:14px;line-height:1.38}
+.bub.sys{font-size:12.5px}
+.bub .who{font-size:11.5px}
+.msgs{height:104px}
+.send input{height:40px}
+.send button{width:40px;height:40px}
+.send button svg{width:16px;height:16px}
+.mi{font-size:14px;padding:11px 12px}
+.ls-x{width:40px;height:40px;font-size:15px}
+#duck{font-size:11px}
+.room-bar .ib{height:34px;padding:0 10px;font-size:12px}
+.room-bar .ib svg{width:16px;height:16px}
+.room-bar .ib.only{width:34px}
+.room-bar .seg button{width:36px;height:30px}
+.room-bar.c0 #transfer,.room-bar.c1 #invite,.room-bar.c2 #toRooms,.room-bar.c3 #exitBtn{width:36px}
+.room-bar{top:calc(8px + env(safe-area-inset-top,0px))}
+@media (max-width:460px){.room-bar .ib{height:36px}.room-bar .ib.only{width:36px}.room-bar .seg button{height:32px}}
+@media (max-width:350px){.room-bar{gap:3px;padding:4px}.room-bar .ib{padding:0 8px}}
+.sp-item span{font-size:11.5px}
+.portal h3{font-size:19px}
+.portal p{font-size:12.5px}
+#diag{font-size:12.5px}
+
+/* невысокий экран. Телефон на боку — две колонки: музыка и разговор.
+   Телефон стоймя с открытой клавиатурой — остаётся только разговор. */
+.cs-right{position:relative}
+body.in-room .wrap{padding:calc(126px + env(safe-area-inset-top,0px)) 0 calc(10px + env(safe-area-inset-bottom,0px))}
+body.guest.in-room .wrap{padding-top:calc(110px + env(safe-area-inset-top,0px))}
+@media (min-height:860px){body.in-room .wrap{padding-bottom:70px}}
+@media (max-height:520px) and (min-width:560px){
+  .console{width:min(720px,calc(100vw - 32px - env(safe-area-inset-left,0px) - env(safe-area-inset-right,0px)));display:grid;grid-template-columns:1fr 1fr;gap:0 18px;padding:10px 14px}
+  body.in-room .wrap,body.guest.in-room .wrap{padding:98px 0 6px}
+  .rb-role{display:none}
+  .row{margin-top:6px}
+  .cs-right .row.tools{margin-top:0}
+  .cb.big{width:44px;height:44px;min-width:44px}
+  .msgs{height:96px}
+  .chat{margin-top:8px}
+  .room-head{top:58px}
+}
+@media (max-height:520px) and (max-width:559px){
+  .cs-left{display:none}
+  body.in-room .wrap,body.guest.in-room .wrap{padding:104px 0 6px}
+  .row.tools{margin-top:0}
+  .rb-role{display:none}
+}
+@media (min-height:521px) and (max-height:640px){.msgs{height:82px}.row{margin-top:7px}}
+/* высокий экран: чату можно больше места */
+@media (min-height:760px){.msgs{height:132px}}
+
+/* кому движение мешает — тому тише */
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+  .reveal{opacity:1;transform:none}
+}
 </style>
 </head>
 <body>
@@ -606,10 +735,11 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
 <img id="glStill" alt="">
 <div class="vignette"></div>
 
-<div class="gate gone" id="gate"><div class="card">
+<div class="gate gone" id="gate" role="dialog" aria-modal="true" aria-label="Pyramid"><div class="card">
+  <select class="lang" id="gateLang"></select>
   <h1>Pyramid</h1>
   <p id="gateLead"></p>
-  <input id="name" autocomplete="nickname">
+  <input id="name" autocomplete="nickname" enterkeyhint="go" maxlength="40">
   <button class="enter" id="enter"></button>
   <p id="gateMic" style="margin-top:16px"></p>
 </div></div>
@@ -707,10 +837,14 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
       <button class="ib exit" id="exitBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h4v16h-4"/><path d="M11 8l-4 4 4 4M7 12h9"/></svg><span id="exitLbl"></span></button>
     </div>
 
-    <div class="rb-role"><span class="dot" id="rbDot"></span><span id="rbRole"></span></div>
+    <div class="room-head">
+      <div class="rb-role"><span class="dot" id="rbDot"></span><span id="rbRole"></span></div>
+      <div class="people" id="people"></div>
+    </div>
     <div class="console" id="console">
+      <div class="cs-left">
       <div class="cs-title" id="title"></div>
-      <div class="cs-state" id="state">—</div>
+      <div class="cs-line"><span class="cs-state" id="state">—</span><span class="cs-sleep" id="sleep"></span></div>
       <input type="range" id="seek" min="0" max="100" value="0">
       <div class="cs-time"><span id="cur">0:00</span><span id="rem">0:00</span></div>
 
@@ -732,12 +866,15 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
           <div class="menu" id="addMenu">
             <button class="mi" id="miFile"></button>
             <button class="mi" id="miUrl"></button>
-            <div class="mi-url" id="urlBox"><input id="urlInput" placeholder="https://…"><button id="urlGo">→</button></div>
+            <div class="mi-url" id="urlBox"><input id="urlInput" type="url" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="https://…"><button id="urlGo">→</button></div>
           </div>
         </div>
+        <button class="db clock" id="timerBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="7.5"/><path d="M12 9v4l2.6 1.8M9.5 2.8h5"/></svg></button>
       </div>
       <input type="file" id="upload" style="display:none"
         accept="audio/*,.mp3,.m4a,.m4b,.aac,.wav,.aif,.aiff,.caf,.flac,.ogg,.oga,.opus,.mp4,.wma,.alac">
+      </div>
+      <div class="cs-right">
 
       <div class="row tools" id="rowTools">
         <div class="seg mic-seg" id="micSeg">
@@ -752,11 +889,12 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
 
 
       <div class="chat" id="chatBox">
-        <div class="msgs" id="chat"></div>
+        <div class="msgs" id="chat" role="log" aria-live="polite" tabindex="0"></div>
         <div class="send">
           <input id="chatInput" enterkeyhint="send">
           <button id="chatSend" aria-label="send"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 20l18-8L3 4v6l12 2-12 2z"/></svg></button>
         </div>
+      </div>
       </div>
       <span id="duck"></span>
     </div>
@@ -769,7 +907,13 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
   </div>
 </div>
 
-<div class="lib-sheet" id="libSheet"><div class="ls-inner">
+<!-- одна шторка на всё: участник, таймер, итог встречи; содержимое собирает meeting.js -->
+<div class="sheet-back" id="sheetBack"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+  <h3 id="sheetTitle"></h3>
+  <div id="sheetBody"></div>
+</div></div>
+
+<div class="lib-sheet" id="libSheet"><div class="ls-inner" role="dialog" aria-modal="true" aria-labelledby="libTitle">
   <div class="ls-grip"></div>
   <div class="ls-head"><span id="libTitle"></span><button class="ls-x" id="libClose">✕</button></div>
   <div class="ls-body" id="libMenu"></div>
@@ -780,7 +924,7 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
   <div class="sp-grid" id="spGrid"></div>
 </div></div>
 
-<div class="sheet-back" id="inviteBack"><div class="sheet">
+<div class="sheet-back" id="inviteBack"><div class="sheet" role="dialog" aria-modal="true" aria-labelledby="inviteTitle">
   <h3 id="inviteTitle"></h3>
   <p class="note" id="inviteNote"></p>
   <button class="opt" id="optShare" hidden><span class="ic">↗</span><span></span></button>
@@ -797,9 +941,12 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
 <template id="icMic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" stroke="none"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/></svg></template>
 <template id="icMicOff"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3" fill="currentColor" stroke="none"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/><path d="M3.5 3.5l17 17" stroke-width="2.3"/></svg></template>
 
-<audio id="remoteAudio" autoplay playsinline></audio>
-<div id="toast"></div>
-<div id="hint"></div>
+<!-- голоса гостей: по элементу на каждого, все получают разрешение звучать при входе -->
+<audio id="remoteAudio" class="voice" autoplay playsinline></audio>
+<audio class="voice" autoplay playsinline></audio>
+<audio class="voice" autoplay playsinline></audio>
+<div id="toast" role="status" aria-live="polite"></div>
+<button id="hint" type="button"></button>
 <!-- Библиотека графики лежит на нашем сервере: внешнее хранилище открывается не из каждой
      сети, а страница его ждала. defer — страница видна сразу, код догружается следом. -->
 <script defer src="three.min.js"></script>
@@ -807,6 +954,9 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
 <script defer src="day.js"></script>
 <script defer src="scene.js"></script>
 <script defer src="chunker.js"></script>
+<script defer src="music.js"></script>
+<script defer src="voice.js"></script>
 <script defer src="app.js"></script>
+<script defer src="meeting.js"></script>
 </body>
 </html>

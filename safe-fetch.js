@@ -55,8 +55,8 @@ function checkUrl(raw) {
 function download(raw, dest, opts) {
   const o = Object.assign({ max: 80e6, hops: 5, idleMs: 20000, totalMs: 180000, resolve: dns.lookup }, opts);
   return new Promise((done, bad) => {
-    let req = null, over = false;
-    const stop = e => { if (over) return; over = true; clearTimeout(timer); if (req) req.destroy(); fs.rm(dest, { force: true }, () => bad(e)); };
+    let req = null, out = null, over = false;
+    const stop = e => { if (over) return; over = true; clearTimeout(timer); if (req) req.destroy(); if (out) out.destroy(); fs.rm(dest, { force: true }, () => bad(e)); };
     const timer = setTimeout(() => stop(fail(504, 'источник отвечает слишком долго')), o.totalMs);
     const go = (href, left) => {
       let u; try { u = checkUrl(href); } catch (e) { return stop(e); }
@@ -70,7 +70,7 @@ function download(raw, dest, opts) {
         }
         if (r.statusCode !== 200) { r.resume(); return stop(fail(502, 'источник ответил ' + r.statusCode)); }
         if (+(r.headers['content-length'] || 0) > o.max) return stop(fail(413, 'файл больше ' + Math.round(o.max / 1e6) + ' МБ'));
-        const out = fs.createWriteStream(dest);
+        out = fs.createWriteStream(dest);
         let size = 0;
         r.on('data', c => { size += c.length; if (size > o.max) stop(fail(413, 'файл больше ' + Math.round(o.max / 1e6) + ' МБ')); });
         r.on('aborted', () => stop(fail(502, 'источник оборвал связь')));

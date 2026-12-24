@@ -13,7 +13,8 @@ w.AudioContext=function(){return{state:'running',destination:{},createGain:()=>(
 w.navigator.mediaDevices={getUserMedia:()=>Promise.resolve({getTracks:()=>[{stop(){}}],getAudioTracks:()=>[{enabled:true}]})};
 w.RTCPeerConnection=function(){return{addTrack(){},getSenders:()=>[],close(){},getStats:async()=>({forEach(){}})}};
 w.localStorage.setItem('pyr-name','Тест'); w.PYRAMID_SERVER='http://localhost:8059';
-for(const f of ['i18n.js','day.js','scene.js','chunker.js','app.js']) w.eval(fs.readFileSync(D+f,'utf8'));
+for(const f of ['i18n.js','day.js','scene.js','chunker.js']) w.eval(fs.readFileSync(D+f,'utf8'));
+w.eval(['music.js','voice.js','app.js','meeting.js'].map(f=>fs.readFileSync(D+f,'utf8')).join('\n;'));
 w.document.querySelector('[data-style="green"]').dispatchEvent(new w.MouseEvent('click',{bubbles:true}));
 setTimeout(()=>{
   const api=hits.filter(h=>/\/api\//.test(h)), ws=hits.filter(h=>h.startsWith('WS'));

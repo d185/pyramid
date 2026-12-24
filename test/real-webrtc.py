@@ -191,7 +191,7 @@ def main():
             tone = os.path.join(tempfile.gettempdir(), 'pyr-tone.wav'); make_tone(tone)
             br = pw.chromium.launch(executable_path=os.environ.get('CHROME') or None, args=['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',
                                           '--use-file-for-fake-audio-capture=' + tone,
-                                          '--autoplay-policy=no-user-gesture-required', '--no-sandbox'])
+                                          '--autoplay-policy=no-user-gesture-required', '--no-sandbox'] + (['--disable-3d-apis'] if os.environ.get('NO3D') else []))
             for i in range(int(os.environ.get('ROUNDS', '3'))):
                 c1, A, c2, B, rm, both = pair(br, tone)
                 ok('раунд %d: соединение у обоих' % (i + 1), both)

@@ -11,6 +11,14 @@ window.LANGS = [
 window.I18N = {
 
   en: {
+    'gate.invited': "You have been invited. Allow the microphone, and the music and the conversation begin.",
+    'hint.nohost': "The host is not here yet. Everything starts when they join. Tap to lead the room yourself",
+    'toast.waithost': "The host was here a moment ago — let us wait a little longer",
+    'hint.full': "Two people are here already. If one of them is you on another page, close it — trying again…",
+    'hint.badbrowser': "This browser gives no microphone. Open the link in Safari or Chrome",
+    'invite.share': "Send via…",
+    'bad.toolong': "\"{title}\" is too long for this format. Save it as mp3 or m4a",
+    'badshort.toolong': "too long",
     'gate.leadnew': "A new room. The music plays from each device and stays in shared time. The voice goes straight across.",
     'toast.full': "This room already has two people",
     'toast.elsewhere': "The room was opened in another tab — this one stepped out",
@@ -172,7 +180,7 @@ window.I18N = {
     'tracks.hint': 'The file goes to the server and both devices pull it down before the start. Only that way can they stay in step.',
 
     'chat.title': 'Notebook',
-    'chat.placeholder': 'Write and press Enter',
+    'chat.placeholder': 'Message…',
     'chat.system': 'system',
 
     'vol.music': 'Music',
@@ -220,7 +228,7 @@ window.I18N = {
     'invite.close': 'Close',
     'invite.text': 'Come and listen with me in Pyramid: {link}',
     'invite.subject': 'Pyramid — listening together',
-    'invite.note': 'A guest needs no account. The link lives for 24 hours.',
+    'invite.note': 'A guest needs no account. They may come before you: the room waits for its host.',
 
     'toast.copied': 'Link copied',
     'toast.masterleads': 'The Master leads the music',
@@ -242,6 +250,14 @@ window.I18N = {
   },
 
   ru: {
+    'gate.invited': "Вас пригласили. Разрешите микрофон — и начнутся музыка и разговор.",
+    'hint.nohost': "Хозяина комнаты ещё нет. Он войдёт — и всё начнётся. Нажмите, чтобы вести комнату самому",
+    'toast.waithost': "Мастер был здесь только что — подождём ещё немного",
+    'hint.full': "В комнате уже двое. Если один из них — вы на другой странице, закройте её. Пробую ещё раз…",
+    'hint.badbrowser': "Этот браузер не даёт микрофон. Откройте ссылку в Safari или Chrome",
+    'invite.share': "Отправить через…",
+    'bad.toolong': "«{title}» слишком длинный для этого формата. Сохраните его в mp3 или m4a",
+    'badshort.toolong': "слишком длинный",
     'gate.leadnew': "Новая комната. Музыка играет с каждого устройства и держится в общем времени. Голос идёт напрямую.",
     'toast.full': "В этой комнате уже двое",
     'toast.elsewhere': "Комната открыта в другой вкладке — эта вышла",
@@ -403,7 +419,7 @@ window.I18N = {
     'tracks.hint': 'Файл уходит на сервер и скачивается обоим до старта. Только так возможен точный синхрон.',
 
     'chat.title': 'Тетрадь',
-    'chat.placeholder': 'Написать и нажать Enter',
+    'chat.placeholder': 'Сообщение…',
     'chat.system': 'система',
 
     'vol.music': 'Музыка',
@@ -451,7 +467,7 @@ window.I18N = {
     'invite.close': 'Закрыть',
     'invite.text': 'Заходи послушать вместе в Pyramid: {link}',
     'invite.subject': 'Pyramid — слушаем вместе',
-    'invite.note': 'Гостю не нужен аккаунт. Ссылка живёт сутки.',
+    'invite.note': 'Гостю не нужен аккаунт. Он может войти и раньше вас: комната подождёт хозяина.',
 
     'toast.copied': 'Ссылка скопирована',
     'toast.masterleads': 'Музыку ведёт Мастер',
@@ -473,6 +489,14 @@ window.I18N = {
   },
 
   es: {
+    'gate.invited': "Te han invitado. Permite el micrófono y empezarán la música y la conversación.",
+    'hint.nohost': "El anfitrión aún no ha llegado. Todo empieza cuando entre. Toca para dirigir la sala tú",
+    'toast.waithost': "El Maestro estaba aquí hace un momento; esperemos un poco más",
+    'hint.full': "Ya hay dos personas. Si una eres tú en otra página, ciérrala. Reintentando…",
+    'hint.badbrowser': "Este navegador no da micrófono. Abre el enlace en Safari o Chrome",
+    'invite.share': "Enviar con…",
+    'bad.toolong': "«{title}» es demasiado largo para este formato. Guárdalo como mp3 o m4a",
+    'badshort.toolong': "demasiado largo",
     'gate.leadnew': "Una sala nueva. La música suena desde cada dispositivo y se mantiene en un tiempo común. La voz va directa.",
     'toast.full': "En esta sala ya hay dos personas",
     'toast.elsewhere': "La sala se abrió en otra pestaña: esta salió",
@@ -634,7 +658,7 @@ window.I18N = {
     'tracks.hint': 'El archivo va al servidor y ambos lo descargan antes de empezar. Solo así se mantiene la sincronía.',
 
     'chat.title': 'Cuaderno',
-    'chat.placeholder': 'Escribe y pulsa Enter',
+    'chat.placeholder': 'Mensaje…',
     'chat.system': 'sistema',
 
     'vol.music': 'Música',
@@ -682,7 +706,7 @@ window.I18N = {
     'invite.close': 'Cerrar',
     'invite.text': 'Ven a escuchar conmigo en Pyramid: {link}',
     'invite.subject': 'Pyramid — escuchamos juntos',
-    'invite.note': 'El invitado no necesita cuenta. El enlace dura 24 horas.',
+    'invite.note': 'El invitado no necesita cuenta. Puede entrar antes que tú: la sala espera al anfitrión.',
 
     'toast.copied': 'Enlace copiado',
     'toast.masterleads': 'El Anfitrión lleva la música',
@@ -704,6 +728,14 @@ window.I18N = {
   },
 
   fr: {
+    'gate.invited': "Vous êtes invité. Autorisez le micro : la musique et la conversation commencent.",
+    'hint.nohost': "L’hôte n’est pas encore là. Tout commence à son arrivée. Touchez pour diriger la salle vous-même",
+    'toast.waithost': "Le Maître était là il y a un instant, attendons encore un peu",
+    'hint.full': "Il y a déjà deux personnes. Si l’une d’elles est vous sur une autre page, fermez-la. Nouvel essai…",
+    'hint.badbrowser': "Ce navigateur ne donne pas de micro. Ouvrez le lien dans Safari ou Chrome",
+    'invite.share': "Envoyer via…",
+    'bad.toolong': "« {title} » est trop long pour ce format. Enregistrez-le en mp3 ou m4a",
+    'badshort.toolong': "trop long",
     'gate.leadnew': "Une nouvelle salle. La musique sort de chaque appareil et reste dans un temps commun. La voix passe en direct.",
     'toast.full': "Cette salle compte déjà deux personnes",
     'toast.elsewhere': "La salle a été ouverte dans un autre onglet — celui-ci est sorti",
@@ -865,7 +897,7 @@ window.I18N = {
     'tracks.hint': 'Le fichier part sur le serveur et les deux le téléchargent avant le départ. C’est la seule façon de rester ensemble.',
 
     'chat.title': 'Cahier',
-    'chat.placeholder': 'Écrivez puis Entrée',
+    'chat.placeholder': 'Message …',
     'chat.system': 'système',
 
     'vol.music': 'Musique',
@@ -913,7 +945,7 @@ window.I18N = {
     'invite.close': 'Fermer',
     'invite.text': 'Viens écouter avec moi dans Pyramid : {link}',
     'invite.subject': 'Pyramid — on écoute ensemble',
-    'invite.note': 'L’invité n’a besoin d’aucun compte. Le lien vit 24 heures.',
+    'invite.note': 'L’invité n’a besoin d’aucun compte. Il peut arriver avant vous : la salle attend son hôte.',
 
     'toast.copied': 'Lien copié',
     'toast.masterleads': 'C’est le Maître qui mène la musique',
@@ -935,6 +967,14 @@ window.I18N = {
   },
 
   de: {
+    'gate.invited': "Sie sind eingeladen. Erlauben Sie das Mikrofon, dann beginnen Musik und Gespräch.",
+    'hint.nohost': "Der Gastgeber ist noch nicht da. Alles beginnt, wenn er kommt. Tippen, um den Raum selbst zu leiten",
+    'toast.waithost': "Der Meister war gerade noch hier – warten wir noch etwas",
+    'hint.full': "Es sind schon zwei Personen da. Falls eine davon Sie auf einer anderen Seite sind, schließen Sie diese. Neuer Versuch…",
+    'hint.badbrowser': "Dieser Browser gibt kein Mikrofon frei. Öffnen Sie den Link in Safari oder Chrome",
+    'invite.share': "Senden über…",
+    'bad.toolong': "„{title}“ ist für dieses Format zu lang. Bitte als mp3 oder m4a speichern",
+    'badshort.toolong': "zu lang",
     'gate.leadnew': "Ein neuer Raum. Die Musik läuft auf jedem Gerät selbst und bleibt in gemeinsamer Zeit. Die Stimme geht direkt.",
     'toast.full': "In diesem Raum sind schon zwei",
     'toast.elsewhere': "Der Raum wurde in einem anderen Tab geöffnet — dieser ist ausgestiegen",
@@ -1096,7 +1136,7 @@ window.I18N = {
     'tracks.hint': 'Die Datei geht zum Server und beide laden sie vor dem Start herunter. Nur so bleiben sie im Gleichschritt.',
 
     'chat.title': 'Heft',
-    'chat.placeholder': 'Schreiben und Enter drücken',
+    'chat.placeholder': 'Nachricht…',
     'chat.system': 'System',
 
     'vol.music': 'Musik',
@@ -1144,7 +1184,7 @@ window.I18N = {
     'invite.close': 'Schließen',
     'invite.text': 'Komm, hör mit mir in Pyramid: {link}',
     'invite.subject': 'Pyramid — gemeinsam hören',
-    'invite.note': 'Der Gast braucht kein Konto. Der Link lebt 24 Stunden.',
+    'invite.note': 'Der Gast braucht kein Konto. Er kann vor Ihnen kommen: Der Raum wartet auf den Gastgeber.',
 
     'toast.copied': 'Link kopiert',
     'toast.masterleads': 'Die Musik führt der Meister',

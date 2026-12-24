@@ -16,11 +16,30 @@ const SERVER = (window.PYRAMID_SERVER || '').replace(/\/$/, '');
 const api = p => SERVER + p;
 const webOrigin = () => SERVER || location.origin;
 /* ключ устройства: по нему сервер возвращает роль Мастера после обрыва связи */
+const randId = n => {
+  const a = crypto.getRandomValues(new Uint8Array(n));
+  return Array.from(a, x => 'abcdefghijkmnpqrstuvwxyz23456789'[x & 31]).join('');
+};
 const clientKey = (() => {
   let k = localStorage.getItem('pyr-key');
-  if (!k) { k = Math.random().toString(36).slice(2) + Date.now().toString(36); localStorage.setItem('pyr-key', k); }
+  if (!k) { k = randId(24); localStorage.setItem('pyr-key', k); }
   return k;
 })();
+/* Какие комнаты открыл я сам. По этой записи страница говорит серверу, кто она:
+   хозяин комнаты или гость по ссылке. Раньше Мастером становился первый
+   вошедший, и гость, открывший ссылку раньше хозяина, забирал его роль. */
+const ownRooms = {
+  all() { try { return JSON.parse(localStorage.getItem('pyr-own')) || {}; } catch (e) { return {}; } },
+  has(id) { return !!this.all()[id]; },
+  set(id, mine) {
+    if (!id) return;
+    const o = this.all(); if (!!o[id] === !!mine) return;
+    if (mine) o[id] = Date.now(); else delete o[id];
+    Object.keys(o).sort((a, b) => o[b] - o[a]).slice(30).forEach(k => delete o[k]);
+    try { localStorage.setItem('pyr-own', JSON.stringify(o)); } catch (e) { }
+  }
+};
+const esc = x => String(x).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 
 /* Одна невидимая ошибка однажды убила половину приложения.
    Теперь любая всплывает на экран, а не прячется в журнале. */
@@ -59,7 +78,10 @@ const ui = {
 var roomStyle = 'green';   // какая комната открыта у обоих
 
 /* ---------------- язык ---------------- */
-let lang = localStorage.getItem('pyr-lang') || 'en';
+/* Язык: выбранный вручную, а в первый раз — язык телефона. Раньше гость по
+   ссылке всегда видел английский. */
+let lang = localStorage.getItem('pyr-lang')
+  || (navigator.languages || [navigator.language || 'en']).map(x => String(x).slice(0, 2).toLowerCase()).find(x => window.I18N[x]) || 'en';
 if (!window.I18N[lang]) lang = 'en';
 
 function t(key, vars) {
@@ -70,8 +92,7 @@ function t(key, vars) {
 
 function applyLang() {
   document.documentElement.lang = lang;
-  localStorage.setItem('pyr-lang', lang);
-  $('#gateLead').textContent = roomId ? t('gate.lead', { room: roomId }) : t('gate.leadnew');
+  $('#gateLead').textContent = roomId ? t(ownRooms.has(roomId) ? 'gate.lead' : 'gate.invited', { room: roomId }) : t('gate.leadnew');
   $('#name').placeholder = t('gate.name');
   $('#enter').textContent = t('gate.enter');
   $('#gateMic').textContent = t('gate.mic');
@@ -109,6 +130,7 @@ function applyLang() {
   $('#optSms').lastElementChild.textContent = t('invite.sms');
   $('#optMail').lastElementChild.textContent = t('invite.email');
   $('#optWa').lastElementChild.textContent = t('invite.whatsapp');
+  $('#optShare').lastElementChild.textContent = t('invite.share');
   $('#optCopy').lastElementChild.textContent = t('invite.copy');
   $('#optClose').textContent = t('invite.close');
   $('#homeTag').textContent = t('home.tagline');
@@ -281,6 +303,7 @@ let wakeTimer = null;
 function wakeAudio() {
   if (!document.body.classList.contains('in-room')) return;
   const tryNow = () => {
+    if (!document.body.classList.contains('in-room')) { clearInterval(wakeTimer); wakeTimer = null; return; }   // вышли — не будим
     let ok = true;
     [actx, vctx].forEach(c => { if (c && c.state !== 'running') { ok = false; c.resume().catch(() => { }); } });
     if (ok) { clearInterval(wakeTimer); wakeTimer = null; musicBlocked = false; }
@@ -337,34 +360,74 @@ function monoOf(ab) {
   return MP3Chunker.mono(ch);
 }
 
+/* Байты куска k: сервер отдаёт его готовым маленьким файлом */
+function chunkBytes(T, k) {
+  if (T.bytes.has(k)) return T.bytes.get(k);
+  const p = (async () => {
+    for (let n = 0; ; n++) {
+      if (T !== track && T !== loadingTrack) throw new Error('cancelled');
+      try {
+        const r = await fetch(T.src + '?k=' + k + '&v=' + T.ver);
+        if (r.ok) { const b = await r.arrayBuffer(); T.gotChunks++; return b; }
+        if (r.status === 404) throw Object.assign(new Error('missing'), { final: true });
+      } catch (e) { if (e.final) throw e; }
+      await sleep(Math.min(5000, 700 * (n + 1)));      // сеть пропала — пробуем, пока трек нужен
+    }
+  })();
+  T.bytes.set(k, p);
+  p.catch(() => T.bytes.delete(k));
+  return p;
+}
+/* Запас вперёд. Пока играет один кусок, следующие докачиваются в фоне, не быстрее
+   RATE: голосу нужен свободный канал. Через минуту-другую у каждого лежит весь
+   остаток трека, и пропажа сети музыку не прерывает. */
+async function fillAhead(T, from) {
+  const turn = T.fill = {};
+  for (let k = from; k < T.plan.length; k++) {
+    if (T.bytes.has(k)) continue;
+    const t0 = performance.now();
+    let b; try { b = await chunkBytes(T, k); } catch (e) { return; }
+    if (T.fill !== turn || T !== track) return;        // перемотали или сменили трек
+    // первые два куска вперёд — без задержки: это запас на ближайшие сорок секунд
+    if (k >= from + 2) await sleep(Math.max(0, b.byteLength / (RATE * rateScale) * 1000 - (performance.now() - t0)));
+    if (T.fill !== turn || T !== track) return;
+  }
+}
+
+/* Поправка этого браузера. Начало файла расшифровщики обрабатывают по-своему и
+   обрезают на десятки миллисекунд, середину — нет. Кто начал слушать с середины,
+   этой разницы не знал и звучал сдвинутым относительно собеседника. Меряем её на
+   двух коротких отрывках из первых секунд трека. */
+function calibrate(T) {
+  if (T.cal) return T.cal;
+  return T.cal = (async () => {
+    try {
+      const FROM = 80, TO = 240;
+      const get = async r => decodeAB(await (await fetch(T.src + '?k=' + r + '&v=' + T.ver)).arrayBuffer());
+      const [a, b] = await Promise.all([get('0-' + TO), get(FROM + '-' + TO)]);
+      const expect = Math.round(FROM * T.spfCtx);
+      const r = MP3Chunker.align(monoOf(a), monoOf(b), Math.round(60 * T.spfCtx), expect, Math.round(3000 * actx.sampleRate / 44100));
+      T.calScore = r.score;
+      if (r.score > 0.6) { T.delta = r.lag - expect; return; }
+      // в начале тишина — сравнивать нечего; меряем на стыке первых двух кусков
+      if (track === T && T.plan.length > 1) { await getChunk(0); await getChunk(1); }
+    } catch (e) { }
+  })();
+}
+
 /* Расшифровать кусок k и найти, с какого отсчёта трека он начинается */
 async function getChunk(k) {
   const T = track;
   if (!T) return null;
-  if (T.chunks.has(k)) return T.chunks.get(k);
   if (T.whole) return T.chunks.get(0);
-  let c = T.plan[k];
-  if (!c && T.dl && !T.dl.done) { refreshParse(T); c = T.plan[k]; }
+  const had = T.chunks.get(k);
+  if (had) return had.ab ? had : had.p;
+  const c = T.plan[k];
   if (!c) return null;
   const p = (async () => {
-    // нужный участок мог ещё не докачаться — ждём, перечитывая разбор
-    while (T.dl && !T.dl.done && T.parsed.frames < c.to + 2) {
-      if (track !== T) throw new Error('cancelled');
-      if (T.dl.error) throw new Error('download');
-      await sleep(250);
-      refreshParse(T); c = T.plan[k] || c;
-    }
-    if (T.dl && T.dl.done && T.parsed.frames < c.to) { refreshParse(T); c = T.plan[k] || c; }
-    let ab;
-    try { ab = await decodeAB(MP3Chunker.slice(T.parsed, c.from, c.to).buffer); }
-    catch (e1) {
-      // некоторые расшифровщики не принимают кусок без начала файла — подклеиваем первые кадры
-      if (k === 0) throw e1;
-      const head = MP3Chunker.slice(T.parsed, 0, 2), body = MP3Chunker.slice(T.parsed, c.from, c.to);
-      const both = new Uint8Array(head.length + body.length); both.set(head, 0); both.set(body, head.length);
-      ab = await decodeAB(both.buffer);
-      T.headed = true;
-    }
+    const raw = await chunkBytes(T, k);
+    if (track !== T) throw new Error('cancelled');
+    const ab = await decodeAB(raw.slice(0));           // расшифровщик забирает память себе — отдаём копию
     let start;
     if (k === 0) start = 0;
     else {
@@ -377,8 +440,9 @@ async function getChunk(k) {
           Math.round(3000 * actx.sampleRate / 44100));
         start = prev.start + (r.score > 0.6 ? r.lag : expect);
         T.lastScore = r.score;
-        if (r.score > 0.6) T.delta = start - c.from * T.spfCtx;   // запомнить задержку этого браузера
+        if (r.score > 0.6) { T.delta = start - c.from * T.spfCtx; T.cal = Promise.resolve(); }   // запомнить задержку этого браузера
       } else {
+        await calibrate(T);
         start = Math.round(c.from * T.spfCtx + (T.delta || 0));   // перемотка в середину: по счёту кадров
       }
     }
@@ -434,17 +498,21 @@ let scheduling = false;
 async function scheduleAhead() {
   if (scheduling || !playing || !track || track.whole || !actx) return;
   const last = sched[sched.length - 1];
-  if (!last) return;
+  /* Играем, а в очереди пусто: сеть не успела или кусок опоздал. Раньше так и
+     оставалась тишина с надписью «играет». Берём то место, где комната сейчас. */
+  if (!last) { startAt(serverStartAt, serverOffset); return; }
   const k = last.k + 1;
-  if (k >= track.plan.length && track.dl && !track.dl.done) refreshParse(track);
   if (k >= track.plan.length || sched.some(x => x.k === k)) return;
-  const secLeft = (track.chunks.get(last.k).start + track.chunks.get(last.k).ab.length) / actx.sampleRate - musicPos();
+  const lastEntry = track.chunks.get(last.k);
+  if (!lastEntry || !lastEntry.ab) return;
+  const secLeft = (lastEntry.start + lastEntry.ab.length) / actx.sampleRate - musicPos();
   if (secLeft > 8) return;                       // рано — память бережём
   scheduling = true;
   try {
     const tok = loadToken;
     const e = await getChunk(k);
     if (!e || tok !== loadToken || !playing) return;
+    fillAhead(track, k + 1);
     const from = playFrom(e);
     const cur = sched.find(x => x.k === k - 1);
     const item = launch(e, from, true);
@@ -465,83 +533,67 @@ function stopSource() {
   playing = false;
 }
 
+let starting = null;
 async function startAt(startAtServer, offset) {
   if (!buffer || !track) return;
+  if (starting && starting.at === startAtServer && starting.offset === offset && starting.T === track) return;   // это место уже готовится
   stopSource();
   serverStartAt = startAtServer; serverOffset = offset;
-  if (actx.state !== 'running') { try { await actx.resume(); } catch (e) { } }
-  if (actx.state !== 'running') { musicBlocked = true; toast(t('toast.tapmusic')); }
+  const me = starting = { at: startAtServer, offset, T: track };
   const tok = ++loadToken;
-  const sr = actx.sampleRate;
-  const target = Math.max(0, Math.round(expectedPos() * sr));
-  const k = chunkOfSample(target);
-  let e;
-  try { e = await getChunk(k); } catch (er) { reportTrack(currentTrack, 'badformat'); return; }
-  if (tok !== loadToken) return;
-  playing = true;
-  // если перемотали глубже начала куска — стартуем с нужного места внутри него
-  const from = Math.max(playFrom(e), Math.round(expectedPos() * sr));
-  launch(e, from, k > 0);
-  setState('state.playing');
+  try {
+    /* Без касания телефон движок не запустит, и ожидание может не кончиться
+       никогда — ждём недолго и показываем подсказку «коснитесь экрана». */
+    if (actx.state !== 'running') await Promise.race([actx.resume().catch(() => { }), sleep(500)]);
+    if (tok !== loadToken) return;
+    if (actx.state !== 'running') { musicBlocked = true; toast(t('toast.tapmusic')); }
+    const T = track, sr = actx.sampleRate;
+    if (expectedPos() >= buffer.duration) { serverOffset = 0; setState('state.ended'); if (isMaster) wsSend({ type: 'ended' }); return; }
+    let e, k;
+    for (;;) {
+      k = chunkOfSample(Math.max(0, Math.round(expectedPos() * sr)));
+      const slow = setTimeout(() => { if (tok === loadToken) setState('state.loading'); }, 600);
+      try { e = await getChunk(k); }
+      catch (er) { if (tok === loadToken) reportTrack(currentTrack, er.message === 'missing' ? 'network' : 'badformat'); return; }
+      finally { clearTimeout(slow); }
+      if (tok !== loadToken) return;
+      if (chunkOfSample(Math.max(0, Math.round(expectedPos() * sr))) === k) break;   // пока качали, комната ушла в следующий кусок
+    }
+    playing = true;
+    // если перемотали глубже начала куска — стартуем с нужного места внутри него
+    launch(e, Math.max(playFrom(e), Math.round(expectedPos() * sr)), k > 0);
+    if (!T.whole) {
+      for (const key of [...T.chunks.keys()]) if (Math.abs(key - k) > 1) T.chunks.delete(key);   // память: только соседние куски
+      fillAhead(T, k + 1);
+    }
+    setState('state.playing');
+  } finally { if (starting === me) starting = null; }
 }
 
-/* Загрузка трека. Первые полтора мегабайта — сразу: этого хватает на первый кусок,
-   и музыка стартует почти мгновенно. Остальное подтягивается в фоне не быстрее
-   120 КБ/с — это в 7 раз быстрее, чем нужно для звука (MP3 128 кбит/с — 16 КБ/с),
-   но канал остаётся голосу. Частые пакеты голоса не любят длинной очереди перед
-   собой: чем крупнее кусок и быстрее поток, тем длиннее очередь на телефоне
-   (задержка и потери голоса), поэтому куски мелкие, а скорость ниже прежней.
-   Если голос проседает, скорость падает ещё вдвое с лишним (rateScale). */
-const FIRST = 1024 * 1024, PIECE = 128 * 1024, RATE = 120 * 1024;
+/* Загрузка трека. Сервер присылает оглавление и отдаёт трек кусками по 20 секунд —
+   с любого места сразу. Скорость фоновой докачки ограничена: частые пакеты голоса
+   не любят длинной очереди перед собой. 120 КБ/с — это в 5–7 раз быстрее, чем нужно
+   для звука. Если голос проседает, скорость падает ещё вдвое с лишним (rateScale). */
+const RATE = 120 * 1024;
 let rateScale = 1;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-let dl = null;
-async function startDownload(url, token) {
-  const u = url.startsWith('http') ? url : api(url);
-  const r = await fetch(u, { headers: { Range: 'bytes=0-' + (FIRST - 1) } });
-  if (!r.ok) { const e = new Error('http'); e.status = r.status; throw e; }
-  const first = new Uint8Array(await r.arrayBuffer());
-  const total = r.status === 206 ? (+((r.headers.get('Content-Range') || '').split('/')[1]) || first.length) : first.length;
-  const d = { total, buf: new Uint8Array(total), got: 0, done: false, error: null, cancelled: false };
-  d.buf.set(first, 0); d.got = first.length; d.done = d.got >= total;
-  if (dl) dl.cancelled = true;          // прежняя загрузка больше не нужна
-  dl = d;
-  if (!d.done) (async () => {
-    const t0 = performance.now(), start = d.got;
-    while (!d.done) {
-      if (d.cancelled) return;
-      const end = Math.min(total - 1, d.got + PIECE - 1);
-      let rr;
-      try { rr = await fetch(u, { headers: { Range: 'bytes=' + d.got + '-' + end } }); }
-      catch (e) { await sleep(1500); continue; }
-      if (rr.status !== 206) { d.error = rr.status; return; }
-      const b = new Uint8Array(await rr.arrayBuffer());
-      d.buf.set(b, d.got); d.got += b.length;
-      if (d.got >= total) { d.done = true; break; }
-      const should = (d.got - start) / (RATE * rateScale) * 1000, spent = performance.now() - t0;
-      if (should > spent) await sleep(Math.min(1500, should - spent));
-    }
-  })();
-  return d;
-}
-/* разбор кадров по тому, что уже скачано */
-function refreshParse(T) {
-  const d = T.dl;
-  const p = MP3Chunker.parse(d.buf.subarray(0, d.got));
-  if (!p) return false;
-  if (!d.done) {                       // последние два кадра могут быть неполными
-    if (p.frames < 3) return false;
-    p.offs.length = p.frames - 1; p.frames -= 2;
-    p.duration = p.frames * p.spf / p.sampleRate;
+/* файл целиком — для форматов, которые по кускам не режутся (wav, flac, ogg…) */
+async function downloadWhole(T, onStep) {
+  for (let n = 0; ; n++) {
+    try {
+      const r = await fetch(T.src);
+      if (!r.ok) throw Object.assign(new Error('http'), { status: r.status, final: r.status < 500 });
+      const total = +r.headers.get('Content-Length') || T.size, rd = r.body.getReader(), parts = [];
+      let got = 0;
+      for (;;) {
+        const { done, value } = await rd.read(); if (done) break;
+        if (T !== loadingTrack) { rd.cancel().catch(() => { }); throw Object.assign(new Error('cancelled'), { final: true }); }
+        parts.push(value); got += value.length; onStep(got / total);
+      }
+      return await new Blob(parts).arrayBuffer();
+    } catch (e) { if (e.final || n >= 4) throw e; await sleep(1500); }
   }
-  T.parsed = p;
-  T.plan = MP3Chunker.plan(p, CHUNK_SEC, PRE);
-  const perFrame = (p.offs[p.frames] - p.offs[0]) / p.frames;
-  T.estDuration = d.done ? p.duration : (d.total - p.offs[0]) / perFrame * p.spf / p.sampleRate;
-  if (buffer) buffer.duration = T.estDuration;
-  return true;
 }
-
 function reportTrack(tr, reason) {
   setState(reason === 'badformat' ? 'state.badformat' : 'state.loadfail');
   const text = t('bad.' + reason, { title: tr ? tr.title : '' });
@@ -549,7 +601,41 @@ function reportTrack(tr, reason) {
   if (ws && ws.readyState === 1) wsSend({ type: 'note', text });
 }
 
-async function loadTrack(trackId) {
+/* Что сейчас происходит в комнате — по последнему слову сервера. Пока трек
+   грузится, комната может встать на паузу или уйти вперёд; раньше загрузка
+   доигрывала старую команду, и у гостя звучало то, что у Мастера уже стоит. */
+let roomPlay = { trackId: null, playing: false, startAt: 0, offset: 0 };
+function followRoom() {
+  if (!buffer || !track || !currentTrack || currentTrack.id !== roomPlay.trackId) return;
+  if (roomPlay.playing) {
+    const inStep = playing && serverStartAt === roomPlay.startAt && Math.abs(serverOffset - roomPlay.offset) < 0.01;
+    if (!inStep) startAt(roomPlay.startAt, roomPlay.offset); else setState('state.playing');
+  } else {
+    if (playing || starting) { stopSource(); loadToken++; }
+    serverOffset = roomPlay.offset; pos = roomPlay.offset;
+  }
+}
+
+/* Один трек — одна загрузка. Раньше команда «играть», пришедшая до конца
+   загрузки, начинала её сначала: на медленной сети гость не догонял никогда. */
+let loadingTrack = null, loading = null;
+function loadTrack(trackId) {
+  if (loading && loading.id === trackId) return loading.p;
+  if (currentTrack && currentTrack.id === trackId && buffer && track) {   // уже загружен: качать нечего
+    stopSource(); loadToken++;
+    setState('state.ready');
+    wsSend({ type: 'ready', trackId });
+    return Promise.resolve();
+  }
+  const me = loading = { id: trackId, p: null };
+  me.p = doLoad(trackId).finally(() => { if (loading === me) loading = null; });
+  return me.p;
+}
+/* Сколько минут телефон выдержит трек, расшифрованный целиком: минута — это
+   23 МБ памяти. Дальше Safari закрывает страницу, и человек вылетает из комнаты. */
+const WHOLE_MAX_MIN = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform || '')) ? 15 : 60;
+
+async function doLoad(trackId) {
   const tr = tracks.find(x => x.id === trackId);
   if (!tr) return;
   const token = ++loadToken;
@@ -558,44 +644,66 @@ async function loadTrack(trackId) {
   setState('state.loading');
   stopSource();
   buffer = null; track = null;
-  if (dl) dl.cancelled = true;
   if (tr.bad) { reportTrack(tr, tr.bad); return; }
   initAudio();
-  let d;
-  try { d = await startDownload(tr.url, token); }
-  catch (e) {
-    if (token !== loadToken) return;
-    reportTrack(tr, e.status === 404 ? 'missing' : 'network');
-    return;
-  }
-  if (token !== loadToken) return;
+  if (!actx) return;
+  const T = loadingTrack = { src: api(tr.url), ver: '', chunks: new Map(), bytes: new Map(), plan: [], gotChunks: 0, delta: 0, whole: false, spfCtx: 1, fill: null };
+  const stale = () => loadingTrack !== T;
   try {
-    const T = { dl: d, chunks: new Map(), delta: 0, whole: false, parsed: null, plan: [], spfCtx: 1, estDuration: 0 };
-    if (refreshParse(T) && T.parsed.frames > 10) {
-      T.spfCtx = T.parsed.spf * actx.sampleRate / T.parsed.sampleRate;
+    let m = null;
+    for (let n = 0; !m; n++) {
+      if (stale()) return;
+      try {
+        const r = await fetch(T.src + '?meta=1');
+        if (r.status === 404) throw Object.assign(new Error('missing'), { status: 404 });
+        // сервер прежней версии (минута во время выкладки) оглавления не знает и шлёт сам файл
+        if (r.ok) { if (/json/.test(r.headers.get('Content-Type') || '')) m = await r.json(); else { r.body && r.body.cancel(); throw new Error('old server'); } }
+        else throw new Error('http');
+      } catch (e) { if (e.status === 404 || n >= 5) throw e; await sleep(1500); }
+    }
+    if (stale()) return;
+    T.ver = m.ver; T.size = m.size;
+    if (!m.whole) {
+      T.spfCtx = m.spf * actx.sampleRate / m.sampleRate;
+      T.plan = m.plan.map(([from, to], k) => ({ k, from, to }));
+      T.duration = m.duration;
       track = T;
-      await getChunk(0);                         // первый кусок — сразу, остальные по ходу
-      buffer = { duration: T.estDuration };
+      // сразу тот кусок, который сейчас звучит в комнате: гость, вошедший посреди трека, начала не ждёт
+      const here = roomPlay.trackId !== trackId ? 0 : roomPlay.playing ? roomPlay.offset + (now() - roomPlay.startAt) / 1000 : roomPlay.offset;
+      await getChunk(chunkOfSample(Math.max(0, Math.min(here, m.duration - 1)) * actx.sampleRate));
     } else {
-      // не mp3 (wav, m4a…): ждём файл целиком и расшифровываем
-      while (!d.done && !d.error) { if (token !== loadToken) return; ui.state.textContent = t('state.loading') + ' ' + Math.round(d.got / d.total * 100) + '%'; await sleep(300); }
-      if (d.error) throw new Error('download');
-      const ab = await decodeAB(d.buf.buffer);
-      track = { whole: true, chunks: new Map([[0, { k: 0, ab, start: 0 }]]), plan: [{ from: 0, to: 0 }], spfCtx: 1, dl: d };
-      buffer = { duration: ab.duration };
+      const raw = await downloadWhole(T, x => { if (!stale()) ui.state.textContent = t('state.loading') + ' ' + Math.round(x * 100) + '%'; });
+      if (stale()) return;
+      const min = await lengthOf(new Blob([raw])) / 60;
+      if (stale()) return;
+      if (min > WHOLE_MAX_MIN) { reportTrack(tr, 'toolong'); return; }
+      const ab = await decodeAB(raw);
+      if (stale()) return;
+      T.whole = true; T.plan = [{ k: 0, from: 0, to: 0 }]; T.duration = ab.duration;
+      T.chunks.set(0, { k: 0, ab, start: 0 });
+      track = T;
     }
   } catch (e) {
-    if (token === loadToken) reportTrack(tr, 'badformat');
+    if (!stale()) reportTrack(tr, e.status === 404 ? 'missing' : /http|fetch|network|missing|old server|load failed/i.test(e.message || '') ? 'network' : 'badformat');
     return;
   }
-  if (token !== loadToken) return;
+  if (stale()) return;
+  buffer = { duration: T.duration };
   setState('state.ready');
   wsSend({ type: 'ready', trackId });
+}
+/* длина записи без расшифровки — чтобы не взяться за непосильную */
+function lengthOf(blob) {
+  return new Promise(res => {
+    const a = document.createElement('audio'), u = URL.createObjectURL(blob);
+    const end = v => { clearTimeout(tm); URL.revokeObjectURL(u); a.removeAttribute('src'); res(isFinite(v) ? v : 0); };
+    const tm = setTimeout(() => end(0), 4000);
+    a.preload = 'metadata'; a.onloadedmetadata = () => end(a.duration); a.onerror = () => end(0); a.src = u;
+  });
 }
 
 /* каждые 300 мс: подготовить следующий кусок, проверить конец и общие часы */
 setInterval(() => {
-  if (track && track.dl && track.dl.done && !track.final && !track.whole) { refreshParse(track); track.final = true; }
   if (!playing || !buffer || !actx) return;
   if (actx.state !== 'running') { musicBlocked = true; return; }
   scheduleAhead();
@@ -603,7 +711,7 @@ setInterval(() => {
   drift = pos - expectedPos() - outLatency();
   if (pos >= buffer.duration - 0.05) { playing = false; setState('state.ended'); if (isMaster && ws && ws.readyState === 1) wsSend({ type: 'ended' }); }
   // сильно разошлись (телефон уснул, вкладка была в фоне) — перезапуск с нужного места
-  if (Math.abs(drift) > 0.25) { hardResyncs++; startAt(serverStartAt, serverOffset); }
+  if (playing && Math.abs(drift) > 0.25) { hardResyncs++; startAt(serverStartAt, serverOffset); }
 }, 300);
 
 /* полоса прокрутки и время */
@@ -845,7 +953,18 @@ setInterval(() => { if (!document.hidden) checkMic(false); }, 2000);
    и поднять его можно было только перезагрузкой страницы. */
 function syncPeer(peers) {
   const other = peers.find(p => p.id !== selfId);
-  if (!other) { if (otherId || pc) dropCall(); return; }
+  if (!other) {
+    /* Сервер только что перезапустился, и собеседник ещё не успел к нему вернуться.
+       Голос идёт напрямую и жив — не рвём, даём собеседнику двадцать секунд. */
+    if (restartAt && Date.now() - restartAt < 20000 && pc && connectedNow()) {
+      peerAway = true;
+      setTimeout(() => { if (restartAt && peerAway && Date.now() - restartAt >= 20000) { restartAt = 0; dropCall(); } }, 20100);
+      return;
+    }
+    if (otherId || pc) dropCall();
+    return;
+  }
+  restartAt = 0;
   peerAway = !!other.away;
   if (other.id !== otherId) { if (pc) closePeer(); otherId = other.id; }
   isInitiator = selfId < otherId;
@@ -1178,6 +1297,8 @@ function applyDuck() {
 }
 
 /* ---------------- связь с сервером ---------------- */
+let bootId = null, restartAt = 0, fullAt = 0, joined = false;
+const FULL_WAIT = 32000;
 let reconnectDelay = 500, wantRoom = false, reconnectTimer = null, sockDownAt = 0;
 
 /* Бросить текущий сокет, не дожидаясь, пока он закроется сам: на мёртвой сети
@@ -1202,18 +1323,12 @@ function reconnectNow() {
    и музыка каждый раз прерывалась. */
 async function syncMusic(st) {
   if (!st || !st.trackId) { if (!currentTrack) { lastState = ''; ui.state.textContent = ''; } return; }
+  roomPlay = { trackId: st.trackId, playing: st.playing, startAt: st.startAt, offset: st.offset };
   const same = currentTrack && currentTrack.id === st.trackId && buffer && track;
-  if (!same) { await loadTrack(st.trackId); if (!wantRoom) return; }
+  if (!same) { await loadTrack(st.trackId); if (!wantRoom || roomPlay.trackId !== st.trackId) return; }
   else wsSend({ type: 'ready', trackId: st.trackId });   // сервер после нашего возврата ждёт «готов»
-  if (st.playing) {
-    // уже играем от того же старта — не трогаем; иначе заводим по часам комнаты
-    const inStep = playing && serverStartAt === st.startAt && Math.abs(serverOffset - st.offset) < 0.01;
-    if (!inStep) startAt(st.startAt, st.offset); else setState('state.playing');
-  } else {
-    if (playing) stopSource();
-    serverOffset = st.offset; pos = st.offset;
-    if (buffer) setState(!st.paused ? 'state.ready' : st.offset > 0.05 ? 'state.paused' : 'state.stopped');
-  }
+  followRoom();
+  if (!roomPlay.playing && buffer) setState(!st.paused ? 'state.ready' : roomPlay.offset > 0.05 ? 'state.paused' : 'state.stopped');
 }
 
 function connect() {
@@ -1227,8 +1342,11 @@ function connect() {
 
   sock.onopen = () => {
     if (ws !== sock) return;
-    reconnectDelay = 500; lastPong = Date.now();
-    wsSend({ type: 'hello', key: clientKey, sid: pageId, room: roomId, style: roomStyle, name: localStorage.getItem('pyr-name') || t('name.guest') });
+    lastPong = Date.now();
+    wsSend({ type: 'hello', key: clientKey, sid: pageId, room: roomId, style: roomStyle, name: localStorage.getItem('pyr-name') || t('name.guest'),
+      role: ownRooms.has(roomId) ? 'master' : 'guest',
+      // сервер мог перезапуститься и забыть, что играло: Мастер напоминает
+      music: isMaster && currentTrack && buffer ? { trackId: currentTrack.id, offset: playing ? musicPos() : serverOffset, playing, at: now() } : undefined });
     for (let i = 0; i < 8; i++) setTimeout(ping, i * 120);   // быстрая первичная настройка часов
   };
 
@@ -1242,7 +1360,11 @@ function connect() {
         sockDownAt = 0;
         /* Номер прежний — вернулась та же страница, звонок трогать нельзя.
            Номер новый (первый вход или сервер нас уже забыл) — старый звонок недействителен. */
-        const fresh = selfId !== m.selfId;
+        const restarted = !!bootId && !!m.boot && bootId !== m.boot;
+        const fresh = selfId !== m.selfId || (!m.resumed && !restarted);
+        if (m.boot) bootId = m.boot;
+        if (restarted) restartAt = Date.now();
+        fullAt = 0; joined = true; reconnectDelay = 500;
         if (m.iceServers) { cfg = { iceServers: m.iceServers, hasTurn: !!m.hasTurn }; cfgAt = Date.now(); }
         else if (!cfgAt) {
           // сервер прежней версии настроек в приветствии не шлёт (так бывает минуту во время выкладки) — берём по-старому
@@ -1256,8 +1378,9 @@ function connect() {
             if (!window.Scene.restyle(roomStyle)) { try { window.Scene.enter(roomStyle, $('#gl')); } catch (e) { noteError('3D: ' + e.message); } }
         }
         renderTracks(); renderRole(m.peers);
-        ui.chat.innerHTML = '';                     // история приходит целиком: без очистки она удваивалась при каждом возврате
-        m.chat.forEach(addChat);
+        // история приходит целиком: без очистки она удваивалась при каждом возврате;
+        // после перезапуска сервера она пуста — тогда оставляем свою
+        if (m.chat.length || !restarted) { ui.chat.innerHTML = ''; m.chat.forEach(addChat); }
         // голос поднимаем ДО загрузки трека: иначе предложение собеседника
         // придёт, пока мы качаем файл, и потеряется
         syncPeer(m.peers);
@@ -1278,7 +1401,7 @@ function connect() {
       case 'peer-left':
         // звонок закрываем, только если ушёл именно наш собеседник
         if (m.id && m.id !== otherId) break;
-        dropCall();
+        restartAt = 0; dropCall();
         break;
 
       case 'ice':
@@ -1295,20 +1418,32 @@ function connect() {
 
       case 'signal': enqueueSignal(m); break;
       case 'tracks': tracks = m.tracks; renderTracks(); break;
-      case 'load': await loadTrack(m.trackId); break;
+      case 'load':
+        roomPlay = { trackId: m.trackId, playing: false, startAt: 0, offset: m.offset || 0 };
+        await loadTrack(m.trackId);
+        if (wantRoom) followRoom();
+        break;
       case 'play':
+        roomPlay = { trackId: m.trackId, playing: true, startAt: m.startAt, offset: m.offset };
         if (!buffer || currentTrack?.id !== m.trackId) await loadTrack(m.trackId);
-        if (!wantRoom) break;
-        startAt(m.startAt, m.offset);
+        if (wantRoom) followRoom();
         break;
       case 'paused':
-        stopSource(); serverOffset = m.offset; pos = m.offset;
-        setState(m.offset > 0.05 ? 'state.paused' : 'state.stopped');
+        roomPlay.playing = false; roomPlay.offset = m.offset;
+        stopSource(); loadToken++; serverOffset = m.offset; pos = m.offset;
+        if (buffer) setState(m.offset > 0.05 ? 'state.paused' : 'state.stopped');
         break;
+      case 'wait-host': toast(t('toast.waithost')); break;
       case 'speaking': if (!m.id || !otherId || m.id === otherId) { peerSpeaking = m.on; applyDuck(); } break;
       case 'chat': addChat(m.msg); break;
       case 'readyState': break;
-      case 'full': leaveRoom('toast.full'); break;              // в комнате уже двое
+      /* В комнате уже двое. Часто второй — это я сам: открыл ссылку внутри
+         мессенджера, потом в Safari, а прежняя страница ещё числится. Её место
+         освободится через полминуты — пробуем, и только потом отказываем. */
+      case 'full':
+        if (!fullAt) fullAt = Date.now();
+        if (Date.now() - fullAt > FULL_WAIT) leaveRoom('toast.full'); else reconnectDelay = 3000;
+        break;
       case 'closed':                                            // Мастер вышел — гость тоже уходит сразу
         leaveRoom(m.reason === 'elsewhere' ? 'toast.elsewhere' : 'toast.roomclosed'); break;
       case 'master-away': toast(t('toast.masteraway')); break;  // музыку сервер уже поставил на паузу
@@ -1352,6 +1487,7 @@ async function keepAwake() {
     w.addEventListener('release', () => { if (wakeLock === w) wakeLock = null; });
   } catch (e) { }
 }
+document.addEventListener('click', () => keepAwake(), { passive: true });   // часть телефонов даёт удержание только по касанию
 function letSleep() { const w = wakeLock; wakeLock = null; if (w) { try { w.release(); } catch (e) { } } }
 
 /* «Я вернулся». Телефон звонил, экран гас, приложение сворачивали, сменилась
@@ -1396,9 +1532,11 @@ addEventListener('pagehide', e => { if (wantRoom && !e.persisted) wsSend({ type:
    пока причина не исчезнет. */
 function hintText() {
   if (!wantRoom || !document.body.classList.contains('in-room')) return '';
+  if (fullAt) return t('hint.full');
   if (sockDownAt && Date.now() - sockDownAt > 2500) return t(Date.now() - sockDownAt > 12000 ? 'state.waking' : 'state.lost');
   if (remoteBlocked || musicBlocked) return t('hint.tap');
-  if (micError && micOn) return t('hint.nomic');        // микрофон хотят, а его нет; выключил сам — не напоминаем
+  if (joined && !masterId) return t('hint.nohost');
+  if (micError && micOn) return t(navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? 'hint.nomic' : 'hint.badbrowser');        // микрофон хотят, а его нет; выключил сам — не напоминаем
   if (otherId && peerAway) return t('hint.peeraway');
   if (otherId && pc && !connectedNow() && badSince && Date.now() - badSince > 4000) return t('hint.voicewait');
   return '';
@@ -1410,7 +1548,9 @@ setInterval(() => {
   const s = sheet && sheet.classList.contains('on') ? '' : hintText();   // поверх открытой панели не висит
   if (el.textContent !== s && s) el.textContent = s;
   el.classList.toggle('on', !!s);
+  el.classList.toggle('act', !!s && s === t('hint.nohost'));
 }, 500);
+document.querySelector('#hint').onclick = () => { if (joined && !masterId) wsSend({ type: 'take' }); };
 
 /* ---------------- интерфейс ---------------- */
 /* Левая кнопка: медитации, демо и загрузки. Файлы, положенные в
@@ -1430,15 +1570,15 @@ function renderTracks() {
   if (!order.length) html = '<div class="mi empty">' + t('lib.empty') + '</div>';
   order.forEach(g => {
     const name = g === 'upload' ? t('lib.uploads') : g.replace(/[-_]/g, ' ');
-    html += '<div class="gh">' + name + '</div>';
+    html += '<div class="gh">' + esc(name) + '</div>';
     byGroup[g].forEach(x => {
       const cur = currentTrack && x.id === currentTrack.id ? ' aria-current="true"' : '';
       if (x.bad) {
-        html += '<div class="mi broken" title="' + t('bad.' + x.bad, { title: x.title }) + '">' + x.title +
+        html += '<div class="mi broken" title="' + esc(t('bad.' + x.bad, { title: x.title })) + '">' + esc(x.title) +
           '<small>' + t('badshort.' + x.bad) + '</small></div>';
         return;
       }
-      html += '<button class="mi" data-track="' + encodeURIComponent(x.id) + '"' + cur + '>' + x.title + '</button>';
+      html += '<button class="mi" data-track="' + encodeURIComponent(x.id) + '"' + cur + '>' + esc(x.title) + '</button>';
     });
   });
   ui.libMenu.innerHTML = html;
@@ -1482,7 +1622,8 @@ $('#libSheet').onclick = e => { if (e.target === $('#libSheet')) closeLib(); };
 $('#libClose').onclick = closeLib;
 
 function renderRole(peers) {
-  isMaster = selfId === masterId;
+  isMaster = !!selfId && selfId === masterId;
+  if (masterId) ownRooms.set(roomId, isMaster);        // роль могла перейти
   ui.rbRole.textContent = (isMaster ? t('role.master') : t('role.guest'))
     + ' · ' + (peers.length > 1 ? t('peers.two') : t('peers.alone'));
   ui.rbDot.classList.toggle('solo', peers.length < 2);
@@ -1632,7 +1773,7 @@ async function setMode(hp) {
 ui.hpSpk.onclick = () => setMode(false);
 ui.hpHp.onclick = () => setMode(true);
 
-ui.lang.onchange = () => { lang = ui.lang.value; applyLang(); };
+ui.lang.onchange = () => { lang = ui.lang.value; localStorage.setItem('pyr-lang', lang); applyLang(); };
 
 $('#miFile').onclick = () => { closeDrops(); $('#upload').click(); };
 $('#miUrl').onclick = e => { e.stopPropagation(); $('#urlBox').classList.toggle('on'); $('#urlInput').focus(); };
@@ -1641,7 +1782,7 @@ $('#urlGo').onclick = async () => {
   if (!u) return;
   closeDrops(); $('#urlInput').value = ''; toast(t('toast.fetching'));
   try {
-    const r = await fetch(api('/api/fetch?url=' + encodeURIComponent(u)), { method: 'POST' });
+    const r = await fetch(api('/api/fetch?url=' + encodeURIComponent(u)), { method: 'POST', headers: { 'X-Pyr-Key': clientKey, 'X-Pyr-Room': roomId } });
     const txt = await r.text();
     if (!r.ok) return toast(t('toast.uploadfail', { e: txt }));
     const j = JSON.parse(txt);
@@ -1654,8 +1795,9 @@ $('#urlGo').onclick = async () => {
    микрофон и соединение с собеседником продолжали жить. Тем же путём
    гость уходит, когда Мастер закрыл комнату. */
 function leaveRoom(why) {
-  wantRoom = false; loadToken++;
-  if (dl) dl.cancelled = true;
+  const guest = !isMaster;
+  wantRoom = false; loadToken++; loadingTrack = null; loading = null; starting = null;
+  roomPlay = { trackId: null, playing: false, startAt: 0, offset: 0 };
   stopSource();
   buffer = null; currentTrack = null; playing = false;
   track = null;
@@ -1672,6 +1814,12 @@ function leaveRoom(why) {
   callId = null; peerAway = false; badSince = 0; kicks = 0; remoteStream = null;
   remoteBlocked = false; musicBlocked = false;
   selfId = null; masterId = null; isMaster = false;
+  joined = false; fullAt = 0; restartAt = 0; bootId = null;
+  /* Гость, вышедший из чужой комнаты, дальше открывает свою. Раньше кнопка
+     «войти» на главной возвращала его в комнату Мастера. */
+  if (guest) roomId = null;
+  if (wakeTimer) { clearInterval(wakeTimer); wakeTimer = null; }
+  try { if (navigator.audioSession) navigator.audioSession.type = 'auto'; } catch (e) { }   // вернуть айфону обычный режим звука
   letSleep();
   window.Scene.dispose();
   ui.chat.innerHTML = '';
@@ -1699,6 +1847,8 @@ ui.invite.onclick = () => {
   $('#optSms').href = 'sms:' + (isApple ? '&' : '?') + 'body=' + encodeURIComponent(text);
   $('#optMail').href = 'mailto:?subject=' + encodeURIComponent(t('invite.subject')) + '&body=' + encodeURIComponent(text);
   $('#optWa').href = 'https://wa.me/?text=' + encodeURIComponent(text);
+  $('#optShare').hidden = !navigator.share;
+  $('#optShare').onclick = () => { $('#inviteBack').classList.remove('on'); navigator.share({ text: t('invite.text', { link }) }).catch(() => { }); };
   $('#inviteBack').classList.add('on');
 };
 $('#optCopy').onclick = async () => {
@@ -1730,6 +1880,7 @@ ui.upload.onchange = () => {
   // XHR, а не fetch: только он показывает ход загрузки на телефоне
   const x = new XMLHttpRequest();
   x.open('POST', api('/api/upload?name=' + encodeURIComponent(f.name)));
+  x.setRequestHeader('X-Pyr-Key', clientKey); x.setRequestHeader('X-Pyr-Room', roomId);
   x.upload.onprogress = e => {
     if (e.lengthComputable) toast(t('toast.uploading', { p: Math.round(e.loaded / e.total * 100) }));
   };
@@ -1798,7 +1949,7 @@ setInterval(async () => {
     [t('diag.aec'), headphones ? t('diag.aecoff') : t('diag.aecon')],
     [t('diag.mymic'), micError ? t('diag.mic_denied') : !localStream ? '—' : !micOn ? t('diag.mic_off') : t('diag.mic_level') + ' ' + Math.round(selfLevel * 300) + '%'],
     [t('diag.musicstate'), !buffer ? '—' : musicBlocked ? t('diag.m_blocked') : (!playing ? t('diag.m_paused') : t('diag.m_playing')) +
-      (track && !track.whole && sched[0] ? ', ' + t('diag.chunk') + ' ' + (sched[sched.length - 1].k + 1) + '/' + track.plan.length : '') + ', ' + t('diag.stalls') + ' ' + stalls + (track && track.dl && !track.dl.done ? ', ' + t('diag.download') + ' ' + Math.round(track.dl.got / track.dl.total * 100) + '%' : '')],
+      (track && !track.whole && sched[0] ? ', ' + t('diag.chunk') + ' ' + (sched[sched.length - 1].k + 1) + '/' + track.plan.length : '') + ', ' + t('diag.stalls') + ' ' + stalls + (track && !track.whole && track.gotChunks < track.plan.length ? ', ' + t('diag.download') + ' ' + Math.round(track.gotChunks / track.plan.length * 100) + '%' : '')],
     [t('diag.voicepath'), !gotRemote ? '—' : voiceRoute === 'gain'
       ? t('diag.vp_gain') + ': ' + t('diag.vp_in') + ' ' + Math.round(remoteLevel * 300) + '%, ' + t('diag.vp_out') + ' ' + Math.round(outLevel * 300) + '%'
       : t('diag.vp_el') + ', ' + t('diag.vp_net') + ' ' + Math.round(statsRemote * 300) + '%'],
@@ -1808,7 +1959,7 @@ setInterval(async () => {
     [t('diag.scene'), sceneLine()],
     [t('diag.errors'), errLog.length ? errLog.slice(-3).join(' · ') : '—']
   ];
-  ui.diag.innerHTML = rows.map(r => '<div><span>' + r[0] + '</span><b>' + r[1] + '</b></div>').join('');
+  ui.diag.innerHTML = rows.map(r => '<div><span>' + esc(r[0]) + '</span><b>' + esc(r[1]) + '</b></div>').join('');
 }, 1000);
 
 /* Фон главной — настоящий мрамор, тем же генератором, что и стены комнат.
@@ -1931,7 +2082,7 @@ setInterval(() => {
 
 async function enterRoom(style) {
   roomStyle = style || roomStyle;
-  if (!roomId) roomId = Math.random().toString(36).slice(2, 8);
+  if (!roomId) { roomId = randId(10); ownRooms.set(roomId, true); }
   history.replaceState(null, '', '/?room=' + roomId);
   showView('room');
   // графика не должна тянуть за собой звук: если 3D не поднялось, комната работает без неё
@@ -2020,7 +2171,6 @@ async function unlock() {
 $('#enter').onclick = async () => {
   $('#gate').classList.add('gone');
   await unlock();
-  if (!roomId) roomId = Math.random().toString(36).slice(2, 8);
   // выбор пирамиды всегда главнее: раньше застрявший в адресе номер комнаты
   // заставлял открывать гамму по умолчанию
   enterRoom(pendingStyle);
@@ -2059,14 +2209,14 @@ window.__pyr = {
     voiceFallback, selfId, micOn, micError: micError || null, voiceRoute, selfLevel,
     actxState: actx ? actx.state : null, vctxState: vctx ? vctx.state : null, ownVoiceCtx: !!vctx && vctx !== actx, muted: remoteAudio.muted, stalls,
     musicPos: musicPos(), expected: playing ? expectedPos() : null,
-    download: track && track.dl ? Math.round(track.dl.got / track.dl.total * 100) : 100, chunks: track && track.chunks ? track.chunks.size : 0, sched: sched.length,
+    download: track && !track.whole ? Math.round(track.gotChunks / track.plan.length * 100) : 100, chunks: track && track.chunks ? track.chunks.size : 0, sched: sched.length,
     schedInfo: sched.map(x => ({ k: x.k, from: x.from, start: x.startCtx })), lastScore: track ? track.lastScore : null,
     sr: actx ? actx.sampleRate : null, playing, drift, hardResyncs, audioSession: navigator.audioSession ? navigator.audioSession.type : null,
     remoteLevel, outLevel, statsRemote, hasVoiceNode: !!voiceNode, iceState: pc ? pc.iceConnectionState : null, gotRemote, otherId, masterId, isMaster,
     view: document.querySelector('#viewRoom').classList.contains('on') ? 'room' : 'home',
     callId, rebuilds, sockDrops, micRestarts, peerAway, rxRate, sockOpen: !!ws && ws.readyState === 1,
     micLive: !!micTrack(), awake: !!wakeLock, hint: hintText(), stateText: ui.state.textContent, chatCount: ui.chat.children.length,
-    trackId: currentTrack ? currentTrack.id : null, loads: loadToken
+    trackId: currentTrack ? currentTrack.id : null, loads: loadToken, musicLevel: lastLevel, roomId, role: ownRooms.has(roomId) ? 'master' : 'guest'
   }),
   send: m => { if (ws && ws.readyState === 1) wsSend(m); },
   setPeerSpeaking: v => { peerSpeaking = v; },

@@ -143,10 +143,10 @@ def main():
             voice(M, G, 'после повторного входа')
 
             # ================= 7. третий лишний =================
-            c3 = br.new_context(permissions=['microphone'], viewport={'width': 420, 'height': 860})
+            c3 = br.new_context(bypass_csp=True, permissions=['microphone'], viewport={'width': 420, 'height': 860})
             c3.add_init_script(rw.HOOK.replace('NAME', json.dumps('Третий'))); T = c3.new_page()
             T.goto(BASE + '/?room=' + room); T.wait_for_function('window.__pyr'); T.click('#enter')
-            ok('третий по той же ссылке — отказ, он на главной', wait(lambda: S(T)['view'] == 'home', 8), S(T)['view'])
+            ok('третий по той же ссылке — отказ, он на главной', wait(lambda: S(T)['view'] == 'home', 45), S(T)['view'])
             time.sleep(1)
             ok('двое в комнате этого не заметили', connected(M) and connected(G) and S(M)['view'] == 'room' and S(G)['view'] == 'room' and S(M)['otherId'] == S(G)['selfId'])
             c3.close()
@@ -173,9 +173,9 @@ def main():
 
             # ================= 9. вошёл без микрофона и без заглушки =================
             for attempt in range(2):
-                cm = br.new_context(permissions=['microphone'], viewport={'width': 420, 'height': 860})
+                cm = br.new_context(bypass_csp=True, permissions=['microphone'], viewport={'width': 420, 'height': 860})
                 cm.add_init_script(rw.HOOK.replace('NAME', json.dumps('Мастер'))); M = cm.new_page()
-                cg = br.new_context(permissions=['microphone'], viewport={'width': 420, 'height': 860})
+                cg = br.new_context(bypass_csp=True, permissions=['microphone'], viewport={'width': 420, 'height': 860})
                 cg.add_init_script(rw.HOOK.replace('NAME', json.dumps('Гость')))
                 # первый запрос микрофона отклоняется, как если бы гость нажал «Не разрешать»
                 cg.add_init_script("""(() => { const g = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices); let n = 0;

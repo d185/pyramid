@@ -140,6 +140,7 @@ body.guest .item{opacity:.5}
   background:rgba(6,22,15,.9);color:var(--gold-100);border:1px solid rgba(227,200,120,.55);
   padding:9px 16px;border-radius:18px;font-size:13.5px;line-height:1.3;
   opacity:0;transition:.24s;pointer-events:none;width:max-content;max-width:92vw;text-align:center;backdrop-filter:blur(8px)}
+#hint.act{pointer-events:auto;cursor:pointer}
 #hint.on{opacity:1;transform:translateX(-50%)}
 /* последний хороший кадр комнаты: показывается вместо чёрного экрана, пока видеокарта возвращает картинку */
 #glStill{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;display:none;z-index:0;pointer-events:none}
@@ -782,6 +783,7 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
 <div class="sheet-back" id="inviteBack"><div class="sheet">
   <h3 id="inviteTitle"></h3>
   <p class="note" id="inviteNote"></p>
+  <button class="opt" id="optShare" hidden><span class="ic">↗</span><span></span></button>
   <a class="opt" id="optSms"><span class="ic">✉</span><span></span></a>
   <a class="opt" id="optMail"><span class="ic">@</span><span></span></a>
   <a class="opt" id="optWa" target="_blank" rel="noopener"><span class="ic">◍</span><span></span></a>
@@ -798,14 +800,13 @@ body:not(.in-room) .brand{font-size:22px;letter-spacing:.14em}
 <audio id="remoteAudio" autoplay playsinline></audio>
 <div id="toast"></div>
 <div id="hint"></div>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-<!-- Если сеть не пускает к внешнему хранилищу (так бывает в рабочих сетях и некоторых странах),
-     та же библиотека берётся с нашего сервера: комната не должна зависеть от чужого адреса. -->
-<script>window.THREE || document.write('<script src="three.min.js"><\/script>')</script>
-<script src="i18n.js"></script>
-<script src="day.js"></script>
-<script src="scene.js"></script>
-<script src="chunker.js"></script>
-<script src="app.js"></script>
+<!-- Библиотека графики лежит на нашем сервере: внешнее хранилище открывается не из каждой
+     сети, а страница его ждала. defer — страница видна сразу, код догружается следом. -->
+<script defer src="three.min.js"></script>
+<script defer src="i18n.js"></script>
+<script defer src="day.js"></script>
+<script defer src="scene.js"></script>
+<script defer src="chunker.js"></script>
+<script defer src="app.js"></script>
 </body>
 </html>

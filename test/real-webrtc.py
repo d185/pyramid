@@ -109,7 +109,7 @@ def listen_both(M, G, seconds=5):
 
 def pair(br, tone, room=None):
     def mk(name):
-        c = br.new_context(permissions=['microphone'], viewport={'width': 420, 'height': 860})
+        c = br.new_context(bypass_csp=True, permissions=['microphone'], viewport={'width': 420, 'height': 860})
         c.add_init_script(HOOK.replace('NAME', json.dumps(name)))
         pg = c.new_page(); pg.on('pageerror', lambda e: print('   [pageerror]', str(e)[:140])); return c, pg
     cm, M = mk('Мастер'); cg, G = mk('Гость')
@@ -200,7 +200,7 @@ def main():
             if os.environ.get('SKIP_FLOW') == '1':
                 br.close(); print('\nИТОГ: %d из %d' % (sum(results), len(results))); return 0 if all(results) else 1
             def mk(name):
-                c = br.new_context(permissions=['microphone'], viewport={'width': 420, 'height': 860})
+                c = br.new_context(bypass_csp=True, permissions=['microphone'], viewport={'width': 420, 'height': 860})
                 c.add_init_script(HOOK.replace('NAME', json.dumps(name)))
                 return c, c.new_page()
             cm, M = mk('Мастер'); cg, G = mk('Гость')

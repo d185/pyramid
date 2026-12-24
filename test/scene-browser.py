@@ -60,7 +60,7 @@ BRIGHT = """() => new Promise(res => {
 })"""
 
 def enter(br, query=''):
-    c = br.new_context(permissions=['microphone'], viewport={'width': 412, 'height': 880}, device_scale_factor=2)
+    c = br.new_context(bypass_csp=True, permissions=['microphone'], viewport={'width': 412, 'height': 880}, device_scale_factor=2)
     c.add_init_script(HOOK)
     p = c.new_page()
     p.goto(BASE + '/' + query); p.wait_for_function('window.__pyr')

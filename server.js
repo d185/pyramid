@@ -11,7 +11,11 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
+const { pipeline } = require('stream');
 const { WebSocketServer } = require('ws');
+const { download } = require('./safe-fetch');
+const trackIndex = require('./track-index');
 
 const PORT = process.env.PORT || 8080;
 const ROOT = __dirname;
@@ -45,6 +49,10 @@ function sniff(file) {
     else if (txt.startsWith('OggS')) res.kind = 'ogg';
     else if (txt.startsWith('fLaC')) res.kind = 'flac';
     else if (txt.startsWith('FORM')) res.kind = 'aiff';
+    else if (txt.startsWith('caff')) res.kind = 'caf';
+    else if (txt.startsWith('#!AMR')) res.kind = 'amr';
+    else if (b.length > 3 && b.readUInt32BE(0) === 0x1A45DFA3) res.kind = 'webm';
+    else if (b.length > 3 && b.readUInt32BE(0) === 0x3026B275) res.kind = 'wma';
     else res.bad = 'unknown';
     if (!res.bad && st.size < 4096) res.bad = 'tiny';
   }
@@ -52,18 +60,25 @@ function sniff(file) {
   return res;
 }
 
-function listTracks() {
+/* Присланный файл принадлежит устройству, которое его прислало: метка владельца
+   стоит в имени (u-метка-номер-название). Раньше любую загрузку видели и могли
+   слушать во всех комнатах сразу. Теперь её видит только своя комната, а сам
+   адрес файла нельзя угадать. Файлы, положенные в tracks руками, — общие. */
+const ownerTag = key => crypto.createHash('sha256').update('pyramid-upload:' + key).digest('hex').slice(0, 12);
+const UPLOAD_RE = /^u-([0-9a-f]{12})-([0-9a-z]+-[0-9a-f]{16})-(.*)$/;
+
+function listTracks(room) {
   const out = [];
   for (const base of TRACK_DIRS) {
-    if (!fs.existsSync(base)) continue;
     const rel = path.basename(base);
     let entries = [];
     try { entries = fs.readdirSync(base, { withFileTypes: true }); } catch (e) { continue; }
     for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
       if (e.isDirectory()) {
         let files = [];
         try { files = fs.readdirSync(path.join(base, e.name)); } catch (err) { continue; }
-        files.filter(f => AUDIO_RE.test(f)).forEach(f => {
+        files.filter(f => AUDIO_RE.test(f) && !f.startsWith('.')).forEach(f => {
           const info = sniff(path.join(base, e.name, f));
           out.push({
             id: rel + '/' + e.name + '/' + f,
@@ -73,10 +88,12 @@ function listTracks() {
           });
         });
       } else if (AUDIO_RE.test(e.name)) {
+        const up = UPLOAD_RE.exec(e.name);
+        if (up && !(room && room.owners.has(up[1]))) continue;      // чужая загрузка
         const info = sniff(path.join(base, e.name));
         out.push({
           id: rel + '/' + e.name,
-          title: e.name.replace(/^[a-z0-9]{7,12}-/, '').replace(/\.[^.]+$/, ''),
+          title: (up ? up[3] : e.name.replace(/^[a-z0-9]{7,12}-/, '')).replace(/\.[^.]+$/, ''),
           url: '/tracks/' + encodeURIComponent(rel) + '/' + encodeURIComponent(e.name),
           group: 'upload', size: info.size || 0, bad: info.bad || null
         });
@@ -88,6 +105,71 @@ function listTracks() {
 
 /* куда класть присланный файл */
 const UPLOAD_DIR = path.join(ROOT, 'tracks');
+const MAX_FILE = 80e6;
+const OWNER_QUOTA = +process.env.UPLOAD_OWNER_MB * 1e6 || 300e6;     // на одно устройство
+const TOTAL_QUOTA = +process.env.UPLOAD_TOTAL_MB * 1e6 || 1000e6;    // на всех
+
+function uploads() {
+  let names = [];
+  try { names = fs.readdirSync(UPLOAD_DIR); } catch (e) { }
+  return names.map(name => {
+    const m = UPLOAD_RE.exec(name); if (!m) return null;
+    try { const st = fs.statSync(path.join(UPLOAD_DIR, name)); return { name, tag: m[1], size: st.size, at: st.mtimeMs }; } catch (e) { return null; }
+  }).filter(Boolean);
+}
+/* Место для нового файла: старые загрузки того же человека уступают новой,
+   кроме той, что сейчас звучит в какой-нибудь комнате. */
+function makeRoomFor(tag, size) {
+  const list = uploads().sort((a, b) => a.at - b.at);
+  const inUse = new Set([...rooms.values()].map(r => r.state.trackId));
+  let mine = list.filter(x => x.tag === tag).reduce((a, x) => a + x.size, 0);
+  let all = list.reduce((a, x) => a + x.size, 0);
+  for (const x of list) {
+    if (mine + size <= OWNER_QUOTA) break;
+    if (x.tag !== tag || inUse.has('tracks/' + x.name)) continue;
+    try { fs.unlinkSync(path.join(UPLOAD_DIR, x.name)); mine -= x.size; all -= x.size; } catch (e) { }
+  }
+  return mine + size <= OWNER_QUOTA && all + size <= TOTAL_QUOTA;
+}
+
+/* Прислать трек может только тот, кто сейчас в комнате. Раньше — кто угодно,
+   кто знал адрес сайта, и сколько угодно: диск сервера кончался. */
+function uploader(req) {
+  const room = rooms.get(String(req.headers['x-pyr-room'] || '')), key = String(req.headers['x-pyr-key'] || '');
+  if (!room || !key) return null;
+  for (const p of room.peers.values()) if (p.key === key && p.ws) return { room, tag: ownerTag(key) };
+  return null;
+}
+const plain = (res, code, text) => {
+  if (res.headersSent || res.destroyed) return;
+  res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(text);
+};
+
+/* Файл пришёл целиком (по загрузке или по ссылке): проверить, назвать, показать комнате */
+function acceptFile(who, tmp, base, ext, res) {
+  const drop = (code, text) => { fs.rm(tmp, { force: true }, () => { }); plain(res, code, text); };
+  const info = sniff(tmp); sniffCache.clear();
+  if (info.bad === 'empty' || info.bad === 'missing') return drop(400, 'пустой файл');
+  if (info.bad === 'html') return drop(415, 'это веб-страница, а не звук — нужна прямая ссылка на файл');
+  if (info.bad && info.bad !== 'tiny') return drop(415, 'это не звуковой файл');
+  if (!makeRoomFor(who.tag, info.size)) return drop(507, 'на сервере нет места');
+  base = base.replace(/[^\wА-Яа-яЁё .\-]/g, '_').trim().slice(0, 80) || 'трек';
+  if (!AUDIO_RE.test('x' + ext)) ext = '.' + (info.kind || 'mp3');
+  const name = 'u-' + who.tag + '-' + Date.now().toString(36) + '-' + crypto.randomBytes(8).toString('hex') + '-' + base + ext;
+  try { fs.renameSync(tmp, path.join(UPLOAD_DIR, name)); } catch (e) { return drop(500, 'не смог сохранить'); }
+  who.room.owners.add(who.tag);
+  broadcast(who.room, { type: 'tracks', tracks: listTracks(who.room) });
+  res.writeHead(200, { 'Content-Type': MIME['.json'] });
+  // номер — тот же, что в списке: с другим номером присланный трек сам не включался
+  res.end(JSON.stringify({ id: 'tracks/' + name, title: base }));
+}
+const tmpName = () => path.join(UPLOAD_DIR, '.part-' + crypto.randomBytes(8).toString('hex'));
+const splitName = given => {
+  const ext = (given.match(/\.[A-Za-z0-9]{1,5}$/) || [''])[0];
+  return { base: given.slice(0, given.length - ext.length), ext: ext.toLowerCase() };
+};
+// обрывки загрузок от прошлого запуска
+try { fs.readdirSync(UPLOAD_DIR).filter(f => f.startsWith('.part-')).forEach(f => fs.rmSync(path.join(UPLOAD_DIR, f), { force: true })); } catch (e) { }
 
 /* ---------- статика ---------- */
 const MIME = {
@@ -113,14 +195,61 @@ const AUDIO_RE = /\.(mp3|mpga|mp2|m4a|m4b|mp4|aac|adts|wav|wave|aif|aiff|aifc|ca
    в середину трека: плеер просит «байты с такого-то», а получал весь файл
    с начала. Отсюда были ложные «нужен другой формат», остановка на +15
    и заикание у гостя. */
+/* Текст (страница, код) отдаём сжатым и с меткой версии. Раньше при каждом
+   открытии заново качалось всё: 227 КБ текста и 600 КБ графики, без сжатия.
+   Теперь первый вход в несколько раз легче, а повторный — почти пустой ответ
+   «не изменилось». Сжимаем один раз и держим в памяти. */
+const packed = new Map();
+function serveText(res, file, st, req, type, cache) {
+  const ver = st.size + ':' + st.mtimeMs;
+  let e = packed.get(file);
+  if (!e || e.ver !== ver) {
+    e = { ver, p: fs.promises.readFile(file).then(raw => new Promise((ok, no) => zlib.gzip(raw, { level: 9 }, (er, gz) => er ? no(er) : ok({
+      raw, gz, tag: crypto.createHash('sha1').update(raw).digest('base64url').slice(0, 20)
+    })))) };
+    packed.set(file, e);
+  }
+  e.p.then(({ raw, gz, tag }) => {
+    const zip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+    const h = { 'Content-Type': type, 'Cache-Control': cache, ETag: 'W/"' + tag + '"', Vary: 'Accept-Encoding' };
+    const known = String(req.headers['if-none-match'] || '').split(',').map(x => x.trim().replace(/^W\//, ''));
+    if (known.includes('"' + tag + '"')) { res.writeHead(304, h); return res.end(); }
+    const body = zip ? gz : raw;
+    if (zip) h['Content-Encoding'] = 'gzip';
+    h['Content-Length'] = body.length;
+    res.writeHead(200, h);
+    res.end(req.method === 'HEAD' ? undefined : body);
+  }).catch(() => { packed.delete(file); plain(res, 500, 'ошибка чтения'); });
+}
+/* Файл — в ответ. Чтение закрывается вместе с соединением: телефон часто бросает
+   закачку на середине, и раньше открытый файл оставался висеть. */
+const stream = (res, file, range) => pipeline(fs.createReadStream(file, range), res, () => { });
+
+/* ?meta=1 — оглавление трека, ?k=N — готовый кусок N */
+async function serveChunk(res, file, q) {
+  try {
+    let st; try { st = await fs.promises.stat(file); } catch (e) { return plain(res, 404, 'нет файла'); }
+    const ix = await trackIndex.indexOf(file, st);
+    if (q.has('meta')) {
+      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-cache' });
+      return res.end(JSON.stringify(Object.assign(trackIndex.meta(ix), { size: st.size, ver: Math.round(st.mtimeMs).toString(36) + st.size.toString(36) })));
+    }
+    const b = ix && await trackIndex.chunk(file, ix, q.get('k'));
+    if (!b) return plain(res, 404, 'нет такого куска');
+    res.writeHead(200, { 'Content-Type': ix.kind === 'mp3' ? 'audio/mpeg' : 'audio/aac', 'Content-Length': b.length, 'Cache-Control': 'public, max-age=86400' });
+    res.end(b);
+  } catch (e) { console.log('кусок не отдан:', e.message); plain(res, 500, 'ошибка чтения'); }
+}
+
 function serveFile(res, file, req) {
   fs.stat(file, (err, st) => {
-    if (err || !st.isFile()) { res.writeHead(404); return res.end('нет такого файла'); }
+    if (err || !st.isFile()) return plain(res, 404, 'нет такого файла');
     const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
     const isMedia = /^audio\//.test(type);
     // библиотека трёхмерной графики не меняется никогда — пусть лежит в памяти браузера
     const cache = isMedia ? 'public, max-age=86400'
       : path.basename(file) === 'three.min.js' ? 'public, max-age=31536000, immutable' : 'no-cache';
+    if (/^(text|application\/json)/.test(type)) return serveText(res, file, st, req, type, cache);
     const head = req && req.method === 'HEAD';
     const range = req && req.headers.range;
 
@@ -143,7 +272,7 @@ function serveFile(res, file, req) {
         'Accept-Ranges': 'bytes', 'Cache-Control': cache
       });
       if (head) return res.end();
-      return fs.createReadStream(file, { start, end }).pipe(res);
+      return stream(res, file, { start, end });
     }
 
     res.writeHead(200, {
@@ -151,7 +280,7 @@ function serveFile(res, file, req) {
       'Accept-Ranges': isMedia ? 'bytes' : 'none', 'Cache-Control': cache
     });
     if (head) return res.end();
-    fs.createReadStream(file).pipe(res);
+    stream(res, file);
   });
 }
 
@@ -163,16 +292,41 @@ function cors(req, res) {
   if (!/^(capacitor|ionic):\/\/localhost$|^https?:\/\/localhost(:\d+)?$/.test(origin)) return;
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, X-Pyr-Key, X-Pyr-Room');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
   res.setHeader('Access-Control-Max-Age', '86400');
 }
 
+/* Правила для браузера: код — только наш, страницу нельзя вставить в чужую
+   (иначе чужой сайт мог бы выманить нажатие на микрофон), тип файла не угадывать. */
+const CSP = ["default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob:", "media-src 'self' blob: mediastream:",
+  "connect-src 'self' ws: wss: https://ipapi.co https://api.open-meteo.com", "object-src 'none'", "base-uri 'none'",
+  "form-action 'self'", "frame-ancestors 'self'"].join('; ');
+
+/* Папка + путь из адреса → файл внутри этой папки или ничего. Раньше адрес
+   вида /tracks/..%2fserver.js выводил наружу любой файл сервера. */
+function inside(base, rel) {
+  const full = path.resolve(base, '.' + path.sep + rel);
+  return full.startsWith(base + path.sep) && !full.slice(base.length).split(path.sep).some(x => x.startsWith('.')) ? full : null;
+}
+
+/* Один кривой запрос не должен ронять сервер вместе со всеми комнатами:
+   раньше это делал адрес «/%». */
 const server = http.createServer((req, res) => {
+  try { handle(req, res); }
+  catch (e) { console.log('запрос не разобран:', e.message); plain(res, 400, 'непонятный запрос'); }
+});
+
+function handle(req, res) {
   cors(req, res);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', CSP);
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   const url = new URL(req.url, 'http://x');
   const p = decodeURIComponent(url.pathname);
+  if (p.includes('\0')) return plain(res, 400, 'непонятный запрос');
 
   if (p === '/healthz') { res.writeHead(200); return res.end('ok'); }
 
@@ -197,73 +351,51 @@ const server = http.createServer((req, res) => {
   }
 
   if (p === '/api/upload' && req.method === 'POST') {
-    const given = (url.searchParams.get('name') || 'upload').slice(-90);
-    let ext = (given.match(/\.[A-Za-z0-9]{1,5}$/) || [''])[0].toLowerCase();
-    let base = given.slice(0, given.length - ext.length).replace(/[^\wА-Яа-яЁё .\-]/g, '_').trim() || 'трек';
-    // iPhone иногда отдаёт файл без расширения — тогда считаем его mp4-аудио
-    if (!ext || !AUDIO_RE.test('x' + ext)) ext = ext && MIME[ext] ? ext : '.m4a';
-    const name = Date.now().toString(36) + '-' + base + ext;
-    const dest = path.join(UPLOAD_DIR, name);
-    const out = fs.createWriteStream(dest);
+    const who = uploader(req);
+    if (!who) { plain(res, 403, 'сначала войдите в комнату (или обновите страницу)'); return req.resume(); }
+    if (+(req.headers['content-length'] || 0) > MAX_FILE) { plain(res, 413, 'файл больше 80 МБ'); return req.resume(); }
+    const { base, ext } = splitName(String(url.searchParams.get('name') || 'трек').slice(-90));
+    const tmp = tmpName();
     let size = 0, tooBig = false;
-    req.on('data', c => { size += c.length; if (size > 80e6) { tooBig = true; req.destroy(); } });
-    req.on('aborted', () => { out.destroy(); fs.existsSync(dest) && fs.unlinkSync(dest); });
-    req.pipe(out);
-    out.on('error', () => { res.writeHead(500); res.end('не смог сохранить'); });
-    out.on('finish', () => {
-      if (tooBig) { fs.existsSync(dest) && fs.unlinkSync(dest); res.writeHead(413); return res.end('файл больше 80 МБ'); }
-      if (!size) { fs.existsSync(dest) && fs.unlinkSync(dest); res.writeHead(400); return res.end('пустой файл'); }
-      console.log('принят файл', name, Math.round(size / 1e6) + ' МБ');
-      broadcastAll({ type: 'tracks', tracks: listTracks() });
-      res.writeHead(200, { 'Content-Type': MIME['.json'] });
-      res.end(JSON.stringify({ id: name, title: base }));
+    req.on('data', c => { size += c.length; if (size > MAX_FILE && !tooBig) { tooBig = true; plain(res, 413, 'файл больше 80 МБ'); req.destroy(); } });
+    pipeline(req, fs.createWriteStream(tmp), err => {
+      if (err || tooBig) { fs.rm(tmp, { force: true }, () => { }); return plain(res, 500, 'не смог сохранить'); }
+      acceptFile(who, tmp, base, ext, res);
     });
     return;
   }
 
   if (p === '/api/fetch' && req.method === 'POST') {
-    const raw = url.searchParams.get('url') || '';
-    let target;
-    try { target = new URL(raw); } catch (e) { res.writeHead(400); return res.end('это не ссылка'); }
-    if (!/^https?:$/.test(target.protocol)) { res.writeHead(400); return res.end('нужна ссылка http или https'); }
-    // не пускаем сервер стучаться внутрь себя и в локальную сеть
-    if (/^(localhost|0\.0\.0\.0|\[?::1\]?|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(target.hostname)) {
-      res.writeHead(400); return res.end('такой адрес недоступен');
-    }
-    fetch(target.href, { redirect: 'follow' }).then(async r => {
-      if (!r.ok) { res.writeHead(502); return res.end('источник ответил ' + r.status); }
-      const len = +(r.headers.get('content-length') || 0);
-      if (len > 80e6) { res.writeHead(413); return res.end('файл больше 80 МБ'); }
-      const buf = Buffer.from(await r.arrayBuffer());
-      if (buf.length > 80e6) { res.writeHead(413); return res.end('файл больше 80 МБ'); }
-      let base = decodeURIComponent(target.pathname.split('/').pop() || 'track');
-      let ext = (base.match(/\.[A-Za-z0-9]{1,5}$/) || [''])[0].toLowerCase();
-      base = base.slice(0, base.length - ext.length).replace(/[^\wА-Яа-яЁё .\-]/g, '_').trim() || 'track';
-      if (!ext || !AUDIO_RE.test('x' + ext)) {
-        const ct = (r.headers.get('content-type') || '').split(';')[0];
-        ext = Object.keys(MIME).find(k => MIME[k] === ct) || '.mp3';
-      }
-      const name = Date.now().toString(36) + '-' + base + ext;
-      fs.writeFileSync(path.join(UPLOAD_DIR, name), buf);
-      console.log('скачан по ссылке', name, Math.round(buf.length / 1e6) + ' МБ');
-      broadcastAll({ type: 'tracks', tracks: listTracks() });
-      res.writeHead(200, { 'Content-Type': MIME['.json'] });
-      res.end(JSON.stringify({ id: name, title: base }));
-    }).catch(e => { res.writeHead(502); res.end('не смог забрать файл'); });
+    req.resume();
+    const who = uploader(req);
+    if (!who) return plain(res, 403, 'сначала войдите в комнату (или обновите страницу)');
+    if (who.room.fetching) return plain(res, 429, 'предыдущая ссылка ещё скачивается');
+    who.room.fetching = true;
+    const tmp = tmpName();
+    download(url.searchParams.get('url') || '', tmp, { max: MAX_FILE }).then(r => {
+      let last = r.url.pathname.split('/').pop() || 'track';
+      try { last = decodeURIComponent(last); } catch (e) { }
+      const n = splitName(last.slice(-90));
+      if (!AUDIO_RE.test('x' + n.ext)) n.ext = Object.keys(MIME).find(k => MIME[k] === r.type && AUDIO_RE.test('x' + k)) || '';
+      acceptFile(who, tmp, n.base, n.ext, res);
+    }).catch(e => plain(res, e.code >= 400 ? e.code : 502, e.code >= 400 ? e.message : 'не смог забрать файл'))
+      .finally(() => { who.room.fetching = false; });
     return;
   }
 
   if (p.startsWith('/tracks/')) {
-    const parts = p.slice(8).split('/').filter(Boolean).map(x => path.basename(x));
-    if (!parts.length) { res.writeHead(404); return res.end('нет файла'); }
-    const base = parts[0] === 'track' || parts[0] === 'tracks'
-      ? path.join(ROOT, parts.shift()) : path.join(ROOT, 'tracks');
-    return serveFile(res, path.join(base, ...parts), req);
+    const parts = p.slice(8).split('/').filter(Boolean);
+    const base = parts[0] === 'track' || parts[0] === 'tracks' ? path.join(ROOT, parts.shift()) : path.join(ROOT, 'tracks');
+    const f = parts.length && inside(base, parts.join('/'));
+    if (!f || !AUDIO_RE.test(f)) return plain(res, 404, 'нет файла');   // отсюда отдаём только звук
+    if (url.searchParams.has('meta') || url.searchParams.has('k')) return serveChunk(res, f, url.searchParams);
+    return serveFile(res, f, req);
   }
 
-  const file = p === '/' ? path.join(PUBLIC, 'index.html') : path.join(PUBLIC, path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
+  const file = p === '/' ? path.join(PUBLIC, 'index.html') : inside(PUBLIC, p);
+  if (!file) return plain(res, 404, 'нет такого файла');
   serveFile(res, file, req);
-});
+}
 
 /* ---------- TURN: ретранслятор для звонков между разными сетями ----------
    Два телефона в разных сетях, особенно на мобильном интернете, почти никогда
@@ -373,7 +505,9 @@ function iceFor(timeoutMs) {
 }
 
 /* ---------- комнаты ---------- */
-const wss = new WebSocketServer({ server });
+/* Сообщения комнаты маленькие; самое большое — описание звонка, несколько килобайт */
+const BOOT = crypto.randomBytes(4).toString('hex');       // какой запуск сервера: страница по нему видит перезапуск
+const wss = new WebSocketServer({ server, maxPayload: 128 * 1024 });
 const rooms = new Map();
 
 /* В комнате двое. Третий, открывший ту же ссылку, раньше ломал звонок обоим:
@@ -392,6 +526,7 @@ function getRoom(id) {
   if (!rooms.has(id)) {
     rooms.set(id, {
       id, peers: new Map(), masterId: null, masterKey: '', masterLeftAt: 0,
+      owners: new Set(), emptyAt: Date.now(), fetching: false,
       state: { trackId: null, playing: false, paused: false, offset: 0, startAt: 0, firstReadyAt: 0, style: 'green' },
       chat: []
     });
@@ -405,7 +540,6 @@ function send(ws, obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o
 function broadcast(room, obj, except) {
   for (const [id, p] of room.peers) if (id !== except && !p.pending) send(p.ws, obj);
 }
-function broadcastAll(obj) { for (const room of rooms.values()) broadcast(room, obj); }
 
 function peersInfo(room) {
   return [...room.peers.entries()].map(([id, p]) => ({
@@ -452,8 +586,8 @@ function dropPeer(room, id) {
   room.peers.delete(id);
   if (room.masterId === id) {
     room.masterId = null; room.masterLeftAt = Date.now();
+    pauseRoom(room, true);
     if (room.peers.size) {
-      pauseRoom(room, true);
       broadcast(room, { type: 'master-away', graceMs: GRACE });
       setTimeout(() => {
         if (rooms.get(room.id) === room && !room.masterId && room.peers.size &&
@@ -461,7 +595,7 @@ function dropPeer(room, id) {
       }, GRACE + 100);
     }
   }
-  if (!room.peers.size) { setTimeout(() => { if (!room.peers.size && rooms.get(room.id) === room) rooms.delete(room.id); }, 120000); return; }
+  if (!room.peers.size) { room.emptyAt = Date.now(); return; }          // пустую комнату уберёт общая чистка
   /* Сначала «ушёл такой-то», потом новый список — и всегда с номером ушедшего.
      Клиент закрывает звонок, только если ушёл именно его собеседник: раньше
      запоздавшее «ушёл» от старого сокета рвало уже новый звонок у обоих. */
@@ -486,12 +620,23 @@ function markAway(room, id) {
 /* Призраки: соединение на мобильной сети рвётся незаметно для сервера, и участник
    остаётся в комнате, никогда не отвечая «готов». Без этой чистки ни один трек
    не мог начаться — он ждал призрака. */
+/* Сколько пустая комната помнит Мастера, музыку и чат. Было две минуты: Мастер
+   отправлял приглашение, задерживался в переписке, комната стиралась — и гость,
+   открыв ссылку, сам становился Мастером. */
+const EMPTY_TTL = +process.env.EMPTY_ROOM_MS || 6 * 3600e3;
 setInterval(() => {
   const now = Date.now();
+  for (const room of [...rooms.values()]) if (!room.peers.size && now - room.emptyAt > EMPTY_TTL) rooms.delete(room.id);
   for (const room of rooms.values())
     for (const [id, p] of [...room.peers.entries()])
       if (p.ws && now - (p.seen || 0) > GHOST) { const w = p.ws; markAway(room, id); try { w.terminate(); } catch (e) { } }
 }, 2500);
+
+function becomeMaster(room, id) {
+  const p = room.peers.get(id);
+  room.masterId = id; room.masterKey = p.key; room.masterLeftAt = 0;
+  if (p.key) room.owners.add(ownerTag(p.key));      // свои прежние загрузки Мастер видит в любой комнате
+}
 
 function maybeStart(room) {
   const st = room.state;
@@ -511,11 +656,37 @@ function maybeStart(room) {
   broadcast(room, { type: 'play', startAt: st.startAt, offset: st.offset, trackId: st.trackId });
 }
 
-wss.on('connection', ws => {
-  let room = null, selfId = null;
+/* Предел входов с одного адреса. С каждым входом уходят пароли ретранслятора,
+   а его трафик платный сверх бесплатного объёма. Обычному человеку, даже с плохой
+   связью, шестидесяти входов в минуту хватает с запасом. */
+const helloLog = new Map();
+const HELLO_MAX = +process.env.HELLO_PER_MIN || 60;
+function tooManyHellos(ip) {
+  const now = Date.now(), h = helloLog.get(ip);
+  if (!h || now - h.at > 60000) { helloLog.set(ip, { at: now, n: 1 }); return false; }
+  return ++h.n > HELLO_MAX;
+}
+setInterval(() => { const now = Date.now(); for (const [ip, h] of helloLog) if (now - h.at > 60000) helloLog.delete(ip); }, 60000);
+
+const STYLE_RE = /^[a-z]{1,16}$/;
+
+wss.on('connection', (ws, req) => {
+  let room = null, selfId = null, tick = 0, burst = 0;
+  const ip = String(req.headers['cf-connecting-ip'] || (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress);
+  // сокет, который не представился, держать незачем
+  const mute = setTimeout(() => { if (!selfId) ws.terminate(); }, 15000);
 
   ws.on('message', data => {
+    // поток мусора: дальше двухсот сообщений в секунду не слушаем
+    const sec = Math.floor(Date.now() / 1000);
+    if (sec !== tick) { tick = sec; burst = 0; }
+    if (++burst > 200) { if (burst > 2000) ws.terminate(); return; }
     let m; try { m = JSON.parse(data); } catch (e) { return; }
+    if (!m || typeof m !== 'object') return;          // «null» раньше ронял весь сервер
+    try { onMessage(m); } catch (e) { console.log('сообщение не разобрано:', m.type, e.message); }
+  });
+
+  function onMessage(m) {
 
     /* часы: отвечаем как можно быстрее и без обработки */
     if (m.type === 'ping') {
@@ -526,6 +697,7 @@ wss.on('connection', ws => {
 
     if (m.type === 'hello') {
       if (room && selfId) return;                       // второе приветствие по тому же сокету
+      if (tooManyHellos(ip)) { ws.close(1013, 'слишком часто'); return; }
       const r = getRoom(String(m.room || 'main').slice(0, 64));
       const key = String(m.key || '').slice(0, 64);
       const sid = String(m.sid || '').slice(0, 64);     // номер открытой страницы: живёт до её закрытия
@@ -559,7 +731,11 @@ wss.on('connection', ws => {
           setTimeout(() => { try { ws.close(); } catch (e) { } }, 200);
           return;
         }
-        id = crypto.randomBytes(6).toString('hex');
+        /* Номер выводится из номера страницы, а не из случая: после перезапуска
+           сервера (выкладка, сбой) та же страница получает тот же номер, и звонок
+           между телефонами перезапуска не замечает. */
+        id = sid && key ? crypto.createHash('sha256').update(r.id + '|' + key + '|' + sid).digest('hex').slice(0, 12)
+          : crypto.randomBytes(6).toString('hex');
         r.peers.set(id, { ws, name, ready: null, speaking: false, key, sid, seen: Date.now(), awaySince: 0, awayTimer: null, pending: true });
       }
       room = r; selfId = id;
@@ -568,11 +744,23 @@ wss.on('connection', ws => {
          приглашение, переключается в Сообщения — Safari рвёт соединение. Раньше
          роль в ту же секунду уходила первому оставшемуся. Теперь Мастер, вернувшись
          с тем же ключом, получает роль обратно, а без него она ждёт его GRACE. */
-      if (key && room.masterKey === key) {
-        room.masterId = selfId; room.masterLeftAt = 0;
-      } else if (!room.masterId && (!room.masterKey || !room.masterLeftAt || Date.now() - room.masterLeftAt > GRACE)) {
-        room.masterId = selfId; room.masterKey = key;  // первый вошёл — тот и Мастер
-        if (m.style) room.state.style = m.style;       // и он же выбирает комнату
+      /* Страница сама говорит, кем вошла: хозяином комнаты (master) или гостем по
+         ссылке (guest). Гость первым вошедшим Мастером больше не становится — он
+         ждёт хозяина. Страницы прежней версии роль не шлют — для них всё как было. */
+      const vacant = !room.masterId && (!room.masterKey || !room.masterLeftAt || Date.now() - room.masterLeftAt > GRACE);
+      if (key && room.masterKey === key) becomeMaster(room, selfId);
+      else if (vacant && m.role !== 'guest') {
+        becomeMaster(room, selfId);
+        if (STYLE_RE.test(m.style)) room.state.style = m.style;       // он же выбирает комнату
+      }
+      /* Сервер перезапускался и забыл, что играло, а Мастер помнит — продолжаем с того же места */
+      const had = m.music;
+      if (room.masterId === selfId && !room.state.trackId && had && typeof had === 'object' &&
+          listTracks(room).some(x => x.id === had.trackId && !x.bad)) {
+        const gone = had.playing ? Math.min(60, Math.max(0, (Date.now() - (+had.at || Date.now())) / 1000)) : 0;
+        Object.assign(room.state, { trackId: had.trackId, offset: Math.max(0, (+had.offset || 0) + gone), playing: false, paused: !had.playing, startAt: 0, firstReadyAt: 0 });
+        for (const x of room.peers.values()) x.ready = null;
+        broadcast(room, { type: 'load', trackId: had.trackId, offset: room.state.offset });
       }
       /* Мастер вернулся, а музыку останавливал сервер — она продолжится сама,
          как только Мастер доложит, что трек у него готов. */
@@ -585,9 +773,9 @@ wss.on('connection', ws => {
         if (!p || p.ws !== ws) return;                  // пока ждали настройки связи, сокет сменился
         p.pending = false;
         send(ws, {
-          type: 'welcome', selfId: myId, resumed, room: mine.id,
+          type: 'welcome', selfId: myId, resumed, boot: BOOT, room: mine.id,
           masterId: mine.masterId, peers: peersInfo(mine),
-          state: mine.state, tracks: listTracks(), chat: mine.chat.slice(-50), serverTime: Date.now(),
+          state: mine.state, tracks: listTracks(mine), chat: mine.chat.slice(-50), serverTime: Date.now(),
           iceServers: ice, hasTurn: hasTurn(ice)
         });
         broadcast(mine, { type: 'peers', peers: peersInfo(mine), masterId: mine.masterId }, myId);
@@ -611,6 +799,7 @@ wss.on('connection', ws => {
 
       case 'style':
         if (!isMaster) return;
+        if (!STYLE_RE.test(m.style)) return;
         st.style = m.style;
         broadcast(room, { type: 'style', style: st.style }, selfId);
         break;
@@ -621,7 +810,7 @@ wss.on('connection', ws => {
         break;
 
       case 'select':
-        if (!isMaster) return;
+        if (!isMaster || !listTracks(room).some(x => x.id === m.trackId)) return;   // такого трека нет
         st.autoPaused = false;
         st.trackId = m.trackId; st.offset = 0; st.playing = false; st.paused = false; st.startAt = 0; st.firstReadyAt = 0;
         for (const p of room.peers.values()) p.ready = null;
@@ -636,8 +825,8 @@ wss.on('connection', ws => {
 
       case 'ready': {
         const me = room.peers.get(selfId);
-        if (me) me.ready = m.trackId;
-        broadcast(room, { type: 'readyState', id: selfId, trackId: m.trackId });
+        if (me) me.ready = String(m.trackId);
+        broadcast(room, { type: 'readyState', id: selfId, trackId: String(m.trackId) });
         maybeStart(room);
         break;
       }
@@ -704,18 +893,29 @@ wss.on('connection', ws => {
         if (!isMaster) return;
         const other = [...room.peers.keys()].find(id => id !== selfId);
         if (other) {
-          room.masterId = other; room.masterLeftAt = 0;
-          room.masterKey = room.peers.get(other).key;   // иначе прежний Мастер по ключу забрал бы роль обратно
+          becomeMaster(room, other);                    // вместе с ключом: иначе прежний Мастер забрал бы роль обратно
           broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId });
         }
         break;
       }
+
+      /* Гость ждёт хозяина, а тот не пришёл: ведёт комнату сам — только по своему
+         нажатию и только пока Мастера нет и его никто не ждёт. */
+      case 'take':
+        if (room.masterId) return;
+        if (room.masterKey && Date.now() - room.masterLeftAt <= GRACE) return send(ws, { type: 'wait-host' });
+        becomeMaster(room, selfId);
+        broadcast(room, { type: 'peers', peers: peersInfo(room), masterId: room.masterId });
+        broadcast(room, { type: 'tracks', tracks: listTracks(room) });
+        maybeStart(room);
+        break;
     }
-  });
+  }
 
   /* Сокет закрылся. Если он всё ещё числится за участником — место держим HOLD;
      если его уже заменил новый сокет той же страницы, делать нечего. */
   ws.on('close', () => {
+    clearTimeout(mute);
     if (!room || !selfId) return;
     const p = room.peers.get(selfId);
     if (p && p.ws === ws) markAway(room, selfId);
@@ -725,13 +925,25 @@ wss.on('connection', ws => {
 
 process.on('SIGTERM', () => {
   console.log('получен SIGTERM, закрываюсь');
-  for (const room of rooms.values()) broadcast(room, { type: 'bye' });
+  /* Сокеты закрываем сразу: страницы за полсекунды перейдут на новую версию
+     сервера. Раньше они ещё пять секунд висели на уходящей. */
+  wss.clients.forEach(w => { try { w.close(1012, 'перезапуск'); } catch (e) { } });
   server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 5000);
+  setTimeout(() => process.exit(0), 3000);
 });
 
 server.listen(PORT, () => {
   console.log('Pyramid слушает http://localhost:' + PORT);
+  // сжать страницу и код заранее, чтобы первый гость не ждал
+  for (const f of fs.readdirSync(PUBLIC)) http.get({ port: server.address().port, path: '/' + f, headers: { 'accept-encoding': 'gzip' } }, r => r.resume()).on('error', () => { });
+  // и заранее разобрать фонотеку, по одному файлу, чтобы не занимать сервер подряд
+  (async () => {
+    for (const x of listTracks()) if (!x.bad) {
+      const f = path.join(ROOT, ...x.id.split('/'));
+      try { await trackIndex.indexOf(f, fs.statSync(f)); } catch (e) { }
+      await new Promise(r => setTimeout(r, 300));
+    }
+  })();
   const broken = listTracks().filter(t => t.bad);
   if (broken.length) console.log('ФАЙЛЫ НЕ ЯВЛЯЮТСЯ ЗВУКОМ:', broken.map(t => t.id + ' (' + t.bad + ')').join(', '));
   if (process.env.ICE_SERVERS && !parseIceText(process.env.ICE_SERVERS))

@@ -313,6 +313,8 @@ body.guest .ib:not(.exit):not(#diagBtn){display:none}
 .cs-state{font-size:10.5px;color:#9CBBAD;margin-top:2px}
 #seek{width:100%;accent-color:var(--gold-500);margin:7px 0 1px;height:14px}
 #seek:disabled{opacity:.45}
+/* у бесконечного звучания нет длины: перематывать нечего */
+body.endless #seek,body.endless #back15,body.endless #fwd15{visibility:hidden}
 .cs-time{display:flex;justify-content:space-between;font-size:10px;color:#8FB5A5}
 .row{display:flex;gap:6px;align-items:center;justify-content:center;margin-top:9px}
 body.guest .master-only{display:none}

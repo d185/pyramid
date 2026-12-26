@@ -50,6 +50,28 @@ function client(room, key, sid, name, opts) {
   let srv = start();
   await sleep(900);
   try {
+    /* ---- бесконечные звучания: файла нет, зерно выбирает сервер ---- */
+    {
+      const A = client('gen', 'kA', 'sA', 'А'), B = client('gen', 'kB', 'sB', 'Б');
+      await A.wait(() => A.welcome); await B.wait(() => B.welcome);
+      ok('бесконечные звучания есть в списке', A.welcome.tracks.filter(x => x.group === 'gen').length === 6);
+      B.send({ type: 'select', trackId: 'gen:light' }); await sleep(150);
+      ok('гость звучание не выбирает', !A.last('load'));
+      A.send({ type: 'select', trackId: 'gen:light' });
+      const la = await A.wait(() => A.last('load')), lb = await B.wait(() => B.last('load'));
+      ok('зерно одно на всю комнату', la && lb && la.trackId === lb.trackId && /^gen:light:\d+$/.test(la.trackId), la && la.trackId);
+      A.send({ type: 'ready', trackId: la.trackId }); B.send({ type: 'ready', trackId: la.trackId });
+      ok('играет, когда готовы все', !!await B.wait(() => B.last('play')));
+      const n = A.log.length; for (const bad of ['gen:nope', 'gen:light:12x', 'gen:../server', 'gen:light:123456789012']) A.send({ type: 'select', trackId: bad });
+      await sleep(200); ok('выдуманных звучаний нет', !A.log.slice(n).some(m => m.type === 'load'));
+      A.send({ type: 'select', trackId: 'gen:light' }); const l2 = await A.wait(() => { const m = A.last('load'); return m !== la && m; });
+      ok('выбрали снова — новое зерно', l2 && l2.trackId !== la.trackId);
+      A.kill(); B.kill();
+      const R = client('gen2', 'kR', 'sR', 'Р', { hello: { music: { trackId: 'gen:bowls:77', offset: 1234, playing: true, at: Date.now() } } });
+      const lr = await R.wait(() => R.last('load') || (R.welcome && R.welcome.state.trackId && { trackId: R.welcome.state.trackId, offset: R.welcome.state.offset }));
+      ok('после перезапуска сервера — то же звучание с того же места', lr && lr.trackId === 'gen:bowls:77' && Math.abs(lr.offset - 1234) < 2, lr && lr.offset); R.kill();
+    }
+
     /* ---- вход двоих ---- */
     const M = client('r1', 'kM', 'sM', 'Мастер'), G = client('r1', 'kG', 'sG', 'Гость');
     await M.wait(() => M.welcome); await G.wait(() => G.welcome);

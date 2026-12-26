@@ -157,7 +157,7 @@ function applyLang() {
   $('#roomsH').textContent = t('home.roomsH');
   renderToday();
   renderMode();
-  if (!currentTrack) ui.title.textContent = t('player.none');
+  ui.title.textContent = currentTrack ? titleOf(currentTrack) : t('player.none');
   if (lastState) ui.state.textContent = t(lastState);
   renderTracks();
 }
@@ -362,7 +362,7 @@ function connect() {
         else setSleep(m.timer);
         micSaid = null; tellMic();
         await syncMusic(m.state);
-        if (m.state.playing) diaryTrack(currentTrack && currentTrack.title);     // вошёл посреди трека
+        if (m.state.playing) diaryTrack(titleOf(currentTrack));     // вошёл посреди трека
         break;
       }
 
@@ -401,7 +401,7 @@ function connect() {
         roomPlay = { trackId: m.trackId, playing: true, startAt: m.startAt, offset: m.offset };
         if (!buffer || currentTrack?.id !== m.trackId) await loadTrack(m.trackId);
         if (wantRoom) followRoom();
-        diaryTrack(currentTrack && currentTrack.title);
+        diaryTrack(titleOf(currentTrack));
         break;
       case 'paused':
         roomPlay.playing = false; roomPlay.offset = m.offset;
@@ -549,20 +549,20 @@ function renderTracks() {
     if (!byGroup[g]) { byGroup[g] = []; order.push(g); }
     byGroup[g].push(x);
   });
-  order.sort((a, b) => (b === 'upload') - (a === 'upload') || a.localeCompare(b));
+  order.sort((a, b) => (b === 'gen') - (a === 'gen') || (b === 'upload') - (a === 'upload') || a.localeCompare(b));
   let html = '';
   if (!order.length) html = '<div class="mi empty">' + t('lib.empty') + '</div>';
   order.forEach(g => {
-    const name = g === 'upload' ? t('lib.uploads') : g.replace(/[-_]/g, ' ');
+    const name = g === 'gen' ? t('lib.gen') : g === 'upload' ? t('lib.uploads') : g.replace(/[-_]/g, ' ');
     html += '<div class="gh">' + esc(name) + '</div>';
     byGroup[g].forEach(x => {
-      const cur = currentTrack && x.id === currentTrack.id ? ' aria-current="true"' : '';
+      const cur = currentTrack && x.id === (currentTrack.base || currentTrack.id) ? ' aria-current="true"' : '', title = titleOf(x);
       if (x.bad) {
         html += '<div class="mi broken" title="' + esc(t('bad.' + x.bad, { title: x.title })) + '">' + esc(x.title) +
           '<small>' + t('badshort.' + x.bad) + '</small></div>';
         return;
       }
-      html += '<button class="mi" data-track="' + encodeURIComponent(x.id) + '"' + cur + '>' + esc(x.title) + '</button>';
+      html += '<button class="mi" data-track="' + encodeURIComponent(x.id) + '"' + cur + '>' + esc(title) + '</button>';
     });
   });
   ui.libMenu.innerHTML = html;
@@ -657,7 +657,7 @@ let seeking = false;
 ui.seek.addEventListener('input', () => { seeking = true; });
 ui.seek.addEventListener('change', () => {
   seeking = false;
-  if (!isMaster || !buffer) return;
+  if (!isMaster || !buffer || (track && track.gen)) return;
   moveTo((ui.seek.value / 100) * buffer.duration);
 });
 
@@ -674,7 +674,7 @@ function moveTo(to) {
   // второе нажатие может прийти раньше ответа сервера — считаем от нового места
   roomPlay.offset = to; if (roomPlay.playing) roomPlay.startAt = now() + 250;
 }
-function jump(sec) { if (!needMaster() && buffer) moveTo(roomPos() + sec); }
+function jump(sec) { if (track && track.gen) return; if (!needMaster() && buffer) moveTo(roomPos() + sec); }
 
 ui.play.onclick = () => {
   if (needMaster()) return;
@@ -939,7 +939,7 @@ setInterval(() => {
     [t('diag.aec'), headphones ? t('diag.aecoff') : t('diag.aecon')],
     [t('diag.mymic'), micError ? t('diag.mic_denied') : !localStream ? '—' : !micOn ? t('diag.mic_off') : t('diag.mic_level') + ' ' + Math.round(selfLevel * 300) + '%'],
     [t('diag.musicstate'), !buffer ? '—' : musicBlocked ? t('diag.m_blocked') : (!playing ? t('diag.m_paused') : t('diag.m_playing')) +
-      (track && !track.whole && sched[0] ? ', ' + t('diag.chunk') + ' ' + (sched[sched.length - 1].k + 1) + '/' + track.plan.length : '') + ', ' + t('diag.stalls') + ' ' + stalls + (track && !track.whole && track.gotChunks < track.plan.length ? ', ' + t('diag.download') + ' ' + Math.round(track.gotChunks / track.plan.length * 100) + '%' : '')],
+      (track && !track.whole && sched[0] ? ', ' + t('diag.chunk') + ' ' + (sched[sched.length - 1].k + 1) + '/' + track.plan.length : '') + ', ' + t('diag.stalls') + ' ' + stalls + (track && !track.whole && !track.gen && track.gotChunks < track.plan.length ? ', ' + t('diag.download') + ' ' + Math.round(track.gotChunks / track.plan.length * 100) + '%' : '')],
     [t('diag.level'), Math.round(lastLevel * 100) + '%' + (window.Scene.supported() ? ', ' + window.Scene.fps() + ' fps' : '')],
     [t('diag.socket'), (ws && ws.readyState === 1 ? t('diag.sock_up') : t('diag.sock_down')) + ', ' + t('diag.sock_drops') + ' ' + sockDrops],
     [t('diag.heal'), t('diag.rebuilds') + ' ' + rebuildsTotal + ', ' + t('diag.micrestarts') + ' ' + micRestarts + ', ' + t('diag.awake') + ' ' + (wakeLock ? t('diag.yes') : t('diag.no'))],
@@ -1206,7 +1206,7 @@ window.__pyr = {
     actxState: actx ? actx.state : null, vctxState: vctx ? vctx.state : null, ownVoiceCtx: !!vctx && vctx !== actx, stalls,
     musicPos: musicPos(), expected: playing ? expectedPos() : null,
     download: track && !track.whole ? Math.round(track.gotChunks / track.plan.length * 100) : 100, chunks: track && track.chunks ? track.chunks.size : 0, sched: sched.length,
-    schedInfo: sched.map(x => ({ k: x.k, from: x.from, start: x.startCtx })), lastScore: track ? track.lastScore : null,
+    schedInfo: sched.map(x => ({ k: x.k, from: x.from, start: x.startCtx, rate: x.rate })), lastScore: track ? track.lastScore : null,
     sr: actx ? actx.sampleRate : null, playing, drift, hardResyncs, audioSession: navigator.audioSession ? navigator.audioSession.type : null,
     outLevel, masterId, isMaster,
     view: document.querySelector('#viewRoom').classList.contains('on') ? 'room' : 'home',

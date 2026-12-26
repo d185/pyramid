@@ -67,8 +67,15 @@ function sniff(file) {
 const ownerTag = key => crypto.createHash('sha256').update('pyramid-upload:' + key).digest('hex').slice(0, 12);
 const UPLOAD_RE = /^u-([0-9a-f]{12})-([0-9a-z]+-[0-9a-f]{16})-(.*)$/;
 
+/* Бесконечные звучания: файлов у них нет, звук считают сами телефоны (public/ambient.js).
+   Номер встречи — зерно — выбирает сервер, поэтому у всех в комнате звучит одно и то же. */
+const GENS = ['light', 'bowls', 'ocean', 'stars', 'stone', 'rain'].map(k => ({ id: 'gen:' + k, title: k, url: '', group: 'gen', size: 0, bad: null }));
+const GEN_RE = new RegExp('^gen:(' + GENS.map(g => g.title).join('|') + '):[0-9]{1,10}$');
+const freshSeed = id => /^gen:[a-z]+$/.test(id) ? id + ':' + crypto.randomInt(1, 2 ** 31) : id;
+function knownTrack(room, id) { return GEN_RE.test(id) || listTracks(room).some(x => x.id === id && !x.bad); }
+
 function listTracks(room) {
-  const out = [];
+  const out = [...GENS];
   for (const base of TRACK_DIRS) {
     const rel = path.basename(base);
     let entries = [];
@@ -626,7 +633,7 @@ function selectTrack(room, id) {
 }
 /* следующий трек из той же папки; после последнего — снова первый */
 function nextTrack(room) {
-  const all = listTracks(room).filter(x => !x.bad), cur = all.find(x => x.id === room.state.trackId);
+  const all = listTracks(room).filter(x => !x.bad), cur = all.find(x => x.id === String(room.state.trackId).replace(/^(gen:[a-z]+):\d+$/, '$1'));
   if (!cur) return null;
   const same = all.filter(x => x.group === cur.group);
   return same[(same.indexOf(cur) + 1) % same.length].id;
@@ -814,7 +821,7 @@ wss.on('connection', (ws, req) => {
       /* Сервер перезапускался и забыл, что играло, а Мастер помнит — продолжаем с того же места */
       const had = m.music;
       if (room.masterId === selfId && !room.state.trackId && had && typeof had === 'object' &&
-          listTracks(room).some(x => x.id === had.trackId && !x.bad)) {
+          knownTrack(room, String(had.trackId))) {
         const gone = had.playing ? Math.min(60, Math.max(0, (Date.now() - (+had.at || Date.now())) / 1000)) : 0;
         Object.assign(room.state, { trackId: had.trackId, offset: Math.max(0, (+had.offset || 0) + gone), playing: false, paused: !had.playing, startAt: 0, firstReadyAt: 0 });
         for (const x of room.peers.values()) x.ready = null;
@@ -898,7 +905,7 @@ wss.on('connection', (ws, req) => {
 
       case 'select':
         if (!isMaster || !listTracks(room).some(x => x.id === m.trackId)) return;   // такого трека нет
-        selectTrack(room, m.trackId);
+        selectTrack(room, freshSeed(m.trackId));
         break;
 
       case 'ended':
@@ -1024,7 +1031,7 @@ server.listen(PORT, () => {
   for (const f of fs.readdirSync(PUBLIC)) http.get({ port: server.address().port, path: '/' + f, headers: { 'accept-encoding': 'gzip' } }, r => r.resume()).on('error', () => { });
   // и заранее разобрать фонотеку, по одному файлу, чтобы не занимать сервер подряд
   (async () => {
-    for (const x of listTracks()) if (!x.bad) {
+    for (const x of listTracks()) if (!x.bad && x.group !== 'gen') {
       const f = path.join(ROOT, ...x.id.split('/'));
       try { await trackIndex.indexOf(f, fs.statSync(f)); } catch (e) { }
       await new Promise(r => setTimeout(r, 300));

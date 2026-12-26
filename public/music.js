@@ -86,6 +86,75 @@ function monoOf(ab) {
   return MP3Chunker.mono(ch);
 }
 
+/* ---------- бесконечные звучания (ambient.js) ----------
+   Файла нет: куски по 20 секунд считает сам телефон в фоновом потоке. Дальше они
+   идут той же дорогой, что и куски mp3, поэтому общие часы, таймер, громкость,
+   передача роли и возврат после звонка работают одинаково. */
+const GEN_SEC = 0.02, GEN_CHUNK = 1000, GEN_HOURS = 24;       // «кадр» 20 мс, кусок 20 с
+let genWorker = null, genKey = 0, genWait = new Map();
+/* gen:bowls:123456 → звучание bowls, зерно 123456 (его выбирает сервер, одно на всю комнату) */
+function genOf(id) { const m = /^gen:([a-z]+):(\d{1,10})$/.exec(id || ''); return m ? { kind: m[1], seed: +m[2] } : null; }
+function trackOf(id) {
+  const g = genOf(id), tr = tracks.find(x => x.id === (g ? 'gen:' + g.kind : id));
+  return tr && g ? Object.assign({}, tr, { id, base: tr.id, gen: g }) : tr;
+}
+function titleOf(tr) { return !tr ? '' : /^gen:/.test(tr.id) ? t('gen.' + tr.id.split(':')[1]) : tr.title; }
+function genRender(T, from, n) {
+  return new Promise((res, rej) => {
+    if (!genWorker) {
+      genWorker = new Worker('ambient-worker.js');
+      genWorker.onmessage = e => {
+        const w = genWait.get(e.data.n); if (!w) return;
+        genWait.delete(e.data.n); e.data.error ? w.rej(new Error(e.data.error)) : w.res(e.data);
+      };
+      // поток не поднялся (сеть моргнула в момент загрузки) — следующая просьба начнёт новый
+      genWorker.onerror = () => { const all = [...genWait.values()]; genWait.clear(); genWorker = null; all.forEach(w => w.rej(new Error('network'))); };
+    }
+    const key = ++genKey;
+    genWait.set(key, { res, rej });
+    genWorker.postMessage({ key, id: T.gen.kind, seed: T.gen.seed, sr: actx.sampleRate, from, n });
+  });
+}
+async function genChunk(T, k) {
+  const c = T.plan[k], start = Math.round(c.from * T.spfCtx), n = Math.round(c.to * T.spfCtx) - start;
+  let x;
+  for (let i = 0; ; i++) {
+    try { x = await genRender(T, start, n); break; }
+    catch (e) { if (i >= 3 || (T !== track && T !== loadingTrack)) throw e; await sleep(700 * (i + 1)); }
+  }
+  const ab = actx.createBuffer(2, n, actx.sampleRate);
+  ab.copyToChannel(x.l, 0); ab.copyToChannel(x.r, 1);
+  T.gotChunks++;
+  return { ab, start };
+}
+/* Кусок ставится ровно в конец прежнего по часам движка: у долгих чистых тонов
+   слышен даже сдвиг в миллисекунду. А с общими часами комнаты сходимся скоростью,
+   не больше 0,2 % — это в разы меньше того, что различает слух. */
+function launchGen(e, fromSample) {
+  const sr = actx.sampleRate, prev = sched[sched.length - 1];
+  let when = prev ? prev.startCtx + (fromSample - prev.from) / sr / prev.rate : 0;
+  const joined = prev && when > actx.currentTime + 0.03;
+  if (!joined) {
+    when = ctxForServer(serverStartAt) + fromSample / sr - serverOffset;
+    const late = actx.currentTime + 0.05 - when;
+    if (late > 0) { when += late; fromSample += Math.round(late * sr); }
+  }
+  const offset = (fromSample - e.start) / sr;
+  if (offset >= e.ab.duration) return null;
+  const behind = serverOffset + when - ctxForServer(serverStartAt) - fromSample / sr;     // насколько комната впереди
+  const rate = joined && Math.abs(behind) > 0.002 ? 1 + Math.max(-0.002, Math.min(0.002, behind / 15)) : 1;
+  const src = actx.createBufferSource(), g = actx.createGain();
+  src.buffer = e.ab; src.playbackRate.value = rate;
+  src.connect(g).connect(musicGain);
+  g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(1, when + (joined ? FADE : 1.2));
+  src.start(when, Math.max(0, offset));
+  if (rate !== 1) corrections++;
+  const item = { k: e.k, src, gain: g, from: fromSample, startCtx: when, rate };
+  src.onended = () => { sched = sched.filter(x => x !== item); };
+  sched.push(item);
+  return item;
+}
+
 /* Байты куска k: сервер отдаёт его готовым маленьким файлом */
 function chunkBytes(T, k) {
   if (T.bytes.has(k)) return T.bytes.get(k);
@@ -151,6 +220,13 @@ async function getChunk(k) {
   const c = T.plan[k];
   if (!c) return null;
   const p = (async () => {
+    if (T.gen) {
+      const x = await genChunk(T, k);
+      if (track !== T) throw new Error('cancelled');
+      const e = { k, ab: x.ab, start: x.start, p: null };
+      T.chunks.set(k, e);
+      return e;
+    }
     const raw = await chunkBytes(T, k);
     if (track !== T) throw new Error('cancelled');
     const ab = await decodeAB(raw.slice(0));           // расшифровщик забирает память себе — отдаём копию
@@ -193,11 +269,17 @@ function ctxForServer(ts) { return actx.currentTime + (ts - now()) / 1000 - outL
 function expectedPos() { return serverOffset + (now() - serverStartAt) / 1000; }
 function musicPos() {
   if (!playing || !actx) return serverOffset;
+  if (track && track.gen && sched.length) {
+    let a = sched[0];
+    for (const x of sched) if (x.startCtx <= actx.currentTime) a = x;
+    return a.from / actx.sampleRate + (actx.currentTime - a.startCtx) * a.rate;
+  }
   return anchorTrack + (actx.currentTime - anchorCtx);
 }
 
 /* Запустить кусок e так, чтобы он вступил ровно с отсчёта трека fromSample */
 function launch(e, fromSample, fadeIn) {
+  if (track.gen) return launchGen(e, fromSample);
   const sr = actx.sampleRate;
   // привязка заново к общим часам при каждом куске — так расхождение не накапливается
   anchorCtx = ctxForServer(serverStartAt);
@@ -232,13 +314,13 @@ async function scheduleAhead() {
   const lastEntry = track.chunks.get(last.k);
   if (!lastEntry || !lastEntry.ab) return;
   const secLeft = (lastEntry.start + lastEntry.ab.length) / actx.sampleRate - musicPos();
-  if (secLeft > 8) return;                       // рано — память бережём
+  if (secLeft > (track.gen ? 14 : 8)) return;    // рано — память бережём
   scheduling = true;
   try {
     const tok = loadToken;
     const e = await getChunk(k);
     if (!e || tok !== loadToken || !playing) return;
-    fillAhead(track, k + 1);
+    if (!track.gen) fillAhead(track, k + 1);
     const from = playFrom(e);
     const cur = sched.find(x => x.k === k - 1);
     const item = launch(e, from, true);
@@ -254,7 +336,17 @@ async function scheduleAhead() {
 }
 
 function stopSource() {
-  sched.forEach(x => { try { x.src.onended = null; x.src.stop(); } catch (e) { } });
+  /* Не обрываем, а быстро гасим: обрыв на полуволне слышен как щелчок. */
+  const soft = track && track.gen ? 0.12 : 0.008, at = actx ? actx.currentTime : 0;
+  sched.forEach(x => {
+    try {
+      x.src.onended = null;
+      if (x.startCtx > at) { x.src.stop(); return; }              // ещё не вступил
+      const v = x.gain.gain.value;
+      x.gain.gain.cancelScheduledValues(at); x.gain.gain.setValueAtTime(v, at); x.gain.gain.setTargetAtTime(0, at, soft);
+      x.src.stop(at + soft * 7);
+    } catch (e) { }
+  });
   sched = [];
   playing = false;
 }
@@ -290,7 +382,7 @@ async function startAt(startAtServer, offset) {
     launch(e, Math.max(playFrom(e), Math.round(expectedPos() * sr)), k > 0);
     if (!T.whole) {
       for (const key of [...T.chunks.keys()]) if (Math.abs(key - k) > 1) T.chunks.delete(key);   // память: только соседние куски
-      fillAhead(T, k + 1);
+      if (!T.gen) fillAhead(T, k + 1);
     }
     setState('state.playing');
   } finally { if (starting === me) starting = null; }
@@ -322,7 +414,7 @@ async function downloadWhole(T, onStep) {
 }
 function reportTrack(tr, reason) {
   setState(reason === 'badformat' ? 'state.badformat' : 'state.loadfail');
-  const text = t('bad.' + reason, { title: tr ? tr.title : '' });
+  const text = t('bad.' + reason, { title: titleOf(tr) });
   toast(text);
   if (ws && ws.readyState === 1) wsSend({ type: 'note', text });
 }
@@ -371,11 +463,12 @@ function loadTrack(trackId) {
 const WHOLE_MAX_MIN = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform || '')) ? 15 : 60;
 
 async function doLoad(trackId) {
-  const tr = tracks.find(x => x.id === trackId);
+  const tr = trackOf(trackId);
   if (!tr) return;
   ++loadToken;
   currentTrack = tr;
-  ui.title.textContent = tr.title;
+  ui.title.textContent = titleOf(tr);
+  document.body.classList.toggle('endless', !!tr.gen);
   setState('state.loading');
   stopSource();
   buffer = null; track = null;
@@ -384,6 +477,21 @@ async function doLoad(trackId) {
   if (!actx) return;
   const T = loadingTrack = { src: api(tr.url), ver: '', chunks: new Map(), bytes: new Map(), plan: [], gotChunks: 0, delta: 0, whole: false, spfCtx: 1, fill: null };
   const stale = () => loadingTrack !== T;
+  if (tr.gen) {
+    try {
+      T.gen = tr.gen; T.spfCtx = Math.round(actx.sampleRate * GEN_SEC);
+      const total = GEN_HOURS * 3600 / GEN_SEC;
+      for (let k = 0; k * GEN_CHUNK < total; k++) T.plan.push({ k, from: Math.max(0, k * GEN_CHUNK - PRE), to: (k + 1) * GEN_CHUNK });
+      T.duration = GEN_HOURS * 3600;
+      track = T;
+      await getChunk(chunkOfSample(Math.max(0, roomPlay.trackId === trackId ? roomPos() : 0) * actx.sampleRate));
+    } catch (e) { if (!stale()) reportTrack(tr, 'network'); return; }
+    if (stale()) return;
+    buffer = { duration: T.duration };
+    setState('state.ready');
+    wsSend({ type: 'ready', trackId });
+    return;
+  }
   try {
     let m = null;
     for (let n = 0; !m; n++) {
@@ -457,5 +565,5 @@ setInterval(() => {
   const p = musicPos();
   if (!seeking) ui.seek.value = Math.min(100, (p / buffer.duration) * 100);
   ui.cur.textContent = fmt(Math.max(0, p));
-  ui.rem.textContent = '−' + fmt(Math.max(0, buffer.duration - p));
+  ui.rem.textContent = track && track.gen ? '∞' : '−' + fmt(Math.max(0, buffer.duration - p));
 }, 200);

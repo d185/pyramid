@@ -75,7 +75,7 @@ def main():
             M.click('text=Поющие чаши')
             ok('звучит у обоих', wait(lambda: S(M)['playing'] and S(A)['playing'], 20)); ids = [S(p)['trackId'] for p in (M, A)]
             ok('у обоих одно зерно, его выбрал сервер', ids[0] == ids[1] and ids[0].startswith('gen:bowls:'), ids[0])
-            ok('длины нет: ни полосы, ни остатка', M.inner_text('#rem') == '∞' and M.evaluate("getComputedStyle(document.querySelector('#seek')).visibility") == 'hidden', M.inner_text('#rem'))
+            ok('длины нет: ни полосы, ни остатка', wait(lambda: M.inner_text('#rem') == '∞', 2) and M.evaluate("getComputedStyle(document.querySelector('#seek')).visibility") == 'hidden', M.inner_text('#rem'))
             ok('название на языке человека', M.inner_text('#title') == 'Поющие чаши' and A.inner_text('#title') in ('Поющие чаши', 'Singing bowls'), A.inner_text('#title'))
             time.sleep(8)
             def same(ps, note, sec=7):

@@ -146,6 +146,9 @@ function launchGen(e, fromSample) {
   const src = actx.createBufferSource(), g = actx.createGain();
   src.buffer = e.ab; src.playbackRate.value = rate;
   src.connect(g).connect(musicGain);
+  /* Ноль заранее: из-за округления источник порой вступает на отсчёт раньше, чем
+     громкость, и этот единственный отсчёт слышен как щелчок. */
+  g.gain.value = 0;
   g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(1, when + (joined ? FADE : 1.2));
   src.start(when, Math.max(0, offset));
   if (rate !== 1) corrections++;
@@ -293,7 +296,7 @@ function launch(e, fromSample, fadeIn) {
   const src = actx.createBufferSource(), g = actx.createGain();
   src.buffer = e.ab;
   src.connect(g).connect(musicGain);
-  if (fadeIn) { g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(1, when + FADE); }
+  if (fadeIn) { g.gain.value = 0; g.gain.setValueAtTime(0, when); g.gain.linearRampToValueAtTime(1, when + FADE); }
   src.start(when, Math.max(0, offset));
   const item = { k: e.k, src, gain: g, from: fromSample, startCtx: when };
   src.onended = () => { sched = sched.filter(x => x !== item); };

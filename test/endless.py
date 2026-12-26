@@ -112,6 +112,13 @@ def main():
             ok('ошибок на страницах нет', not any(p.errs for p in (M, A, C)), [p.errs for p in (M, A, C)])
     finally: srv.kill(); os.remove(tap)
 
+def own_rss():
+    """память страниц именно этого браузера: на машине могут работать и другие проверки"""
+    rows = [l.split(None, 3) for l in subprocess.run(['ps', '-eo', 'pid,ppid,rss,args'], capture_output=True, text=True).stdout.splitlines()[1:]]
+    mine = {str(os.getpid())}
+    for _ in range(12): mine |= {r[0] for r in rows if r[1] in mine}
+    return sum(int(r[2]) for r in rows if r[0] in mine and '--type=renderer' in r[3]) / 1024
+
 def soak(br, sec, kind):
     M = person(br, 'Дмитрий', BASE + '/'); M.click('#goRooms'); wait(lambda: S(M)['isMaster'], 10); M.evaluate('window.__pyr.setMic(false)')
     A = person(br, 'Анна', M.evaluate('window.__pyr.inviteLink()'), hz=430); A.click('#enter'); wait(lambda: S(A)['view'] == 'room', 15); A.evaluate('window.__pyr.setMic(false)')
@@ -122,7 +129,7 @@ def soak(br, sec, kind):
     while time.time() - t0 < sec:
         time.sleep(30); _, gaps, x = pull(M); pull(A); x = np.concatenate([tail, x]); c = clicks(x, sr); nc += len(c); where += [round(time.time() - t0)] if c else []; nd += dropouts(x, sr); lv.append(20 * np.log10(np.sqrt((x ** 2).mean()) + 1e-9)); tot += len(x) - len(tail); tail = x[-256:]
         cd.send('HeapProfiler.collectGarbage'); m = {q['name']: q['value'] for q in cd.send('Performance.getMetrics')['metrics']}
-        rss = int(subprocess.run("ps -eo rss,args | grep -- --type=renderer | grep -v grep | awk '{s+=$1} END {print s}'", shell=True, capture_output=True, text=True).stdout or 0) / 1024
+        rss = own_rss()
         mem.append((m['JSHeapUsedSize'] / 1e6, m['Nodes'], rss)); dr.append((off(M), off(A)))
         if len(mem) % 10 == 0: print('  %4d с: щелчков %d, провалов %d, пропусков записи %d, память страницы %.1f МБ, обеих %.0f МБ, расхождение %.1f / %.1f мс' % (time.time() - t0, nc, nd, gaps, mem[-1][0], rss, *dr[-1]), flush=True)
     s = [S(p) for p in (M, A)]; h = len(mem) // 5 or 1

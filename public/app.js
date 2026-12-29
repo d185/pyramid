@@ -507,6 +507,7 @@ addEventListener('pagehide', e => { if (wantRoom && !e.persisted) wsSend({ type:
    говорило уведомление на две секунды — его не успевали прочесть, «коснитесь
    экрана» оставалось тайной, а голос собеседника — неслышным. Плашка висит,
    пока причина не исчезнет. */
+let silentFrom = 0;
 function hintText() {
   if (!wantRoom || !document.body.classList.contains('in-room')) return '';
   if (fullAt) return t('hint.full');
@@ -519,6 +520,15 @@ function hintText() {
   if (away) return t('hint.peeraway', { name: away.name });
   const bad = [...calls.values()].find(c => !c.up() && c.badSince && Date.now() - c.badSince > 4000);
   if (bad) return t('hint.voicewait', { name: bad.name });
+  /* Включён ли беззвучный режим, странице не узнать. Поэтому на айфоне говорим о нём один раз
+     за встречу, когда пошла музыка: коротко, если микрофон включён, и дольше, если его нет. */
+  if (applePhone && playing && silentFrom >= 0) {
+    if (!silentFrom) silentFrom = Date.now();
+    const age = Date.now() - silentFrom;
+    if (age < 4000) return '';                       // пусть сначала уйдут уведомления о входе
+    if (age < (micTrack() ? 16000 : 49000)) return t('hint.silent');
+    silentFrom = -1;
+  }
   return '';
 }
 setInterval(() => {
@@ -528,10 +538,11 @@ setInterval(() => {
   const s = sheet && sheet.classList.contains('on') ? '' : hintText();   // поверх открытой панели не висит
   if (el.textContent !== s && s) el.textContent = s;
   el.classList.toggle('on', !!s);
-  el.classList.toggle('act', !!s && (s === t('hint.nohost') || s === t('hint.micoff')));
+  el.classList.toggle('act', !!s && (s === t('hint.nohost') || s === t('hint.micoff') || s === t('hint.silent')));
   el.tabIndex = s ? 0 : -1;
 }, 500);
-document.querySelector('#hint').onclick = () => {
+document.querySelector('#hint').onclick = e => {
+  if (e.currentTarget.textContent === t('hint.silent')) { silentFrom = -1; e.currentTarget.classList.remove('on'); return; }
   if (joined && !masterId) wsSend({ type: 'take' });
   else if (lateMic && !micOn) setMic(true);
 };
@@ -562,7 +573,7 @@ function renderTracks() {
           '<small>' + t('badshort.' + x.bad) + '</small></div>';
         return;
       }
-      html += '<button class="mi" data-track="' + encodeURIComponent(x.id) + '"' + cur + '>' + esc(title) + '</button>';
+      html += '<button class="mi" data-track="' + encodeURIComponent(x.id) + '"' + cur + (g === 'gen' ? ' lang="en"' : '') + '>' + esc(title) + '</button>';
     });
   });
   ui.libMenu.innerHTML = html;
@@ -821,7 +832,7 @@ function leaveRoom(why) {
      «войти» на главной возвращала его в комнату Мастера. */
   if (guest) roomId = null;
   if (wakeTimer) { clearInterval(wakeTimer); wakeTimer = null; }
-  try { if (navigator.audioSession) navigator.audioSession.type = 'auto'; } catch (e) { }   // вернуть айфону обычный режим звука
+  soundMode(null); silentFrom = 0;    // вернуть айфону обычный режим звука
   letSleep();
   window.Scene.dispose();
   ui.chat.innerHTML = '';
@@ -1141,7 +1152,8 @@ ui.goRooms.onclick = e => { e.preventDefault(); startRoom('green'); };
 async function unlock() {
   /* На iOS 17+ можно прямо сказать Safari, что это звонок, — иначе он угадывает
      режим сам и может увести звук в разговорный динамик у уха. */
-  try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) { }
+  blessQuiet();
+  soundMode(true);
   blessMusic();                       // разрешение музыкального элемента — сразу, в касании
   voiceEls().forEach(a => { try { a.muted = true; a.play().catch(() => { }); } catch (e) { } });
   localStorage.setItem('pyr-name', $('#name').value.trim() || t('name.guest'));

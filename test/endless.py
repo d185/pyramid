@@ -72,11 +72,13 @@ def main():
             M.click('[data-drop=dropLib]'); time.sleep(.3)
             heads = M.evaluate("[...document.querySelectorAll('#libMenu .gh, #dropLib .gh, .gh')].map(x => x.textContent)")
             ok('бесконечные звучания стоят в фонотеке первыми', heads and heads[0] == 'Без конца и пауз', heads[:2])
-            M.click('text=Поющие чаши')
+            names = M.evaluate("[...document.querySelectorAll('#libMenu [data-track^=gen]')].map(x => x.textContent)")
+            ok('девять звучаний, все названия английские', len(names) == 9 and all(n.isascii() for n in names), ', '.join(names))
+            M.click('text=Singing Bowls')
             ok('звучит у обоих', wait(lambda: S(M)['playing'] and S(A)['playing'], 20)); ids = [S(p)['trackId'] for p in (M, A)]
             ok('у обоих одно зерно, его выбрал сервер', ids[0] == ids[1] and ids[0].startswith('gen:bowls:'), ids[0])
             ok('длины нет: ни полосы, ни остатка', wait(lambda: M.inner_text('#rem') == '∞', 2) and M.evaluate("getComputedStyle(document.querySelector('#seek')).visibility") == 'hidden', M.inner_text('#rem'))
-            ok('название на языке человека', M.inner_text('#title') == 'Поющие чаши' and A.inner_text('#title') in ('Поющие чаши', 'Singing bowls'), A.inner_text('#title'))
+            ok('название одно у всех, на любом языке', M.inner_text('#title') == A.inner_text('#title') == 'Singing Bowls', A.inner_text('#title'))
             time.sleep(8)
             def same(ps, note, sec=7):
                 for p in ps: rec(p, True)
@@ -103,12 +105,24 @@ def main():
             ok('громкость у каждого своя', M.evaluate('musicGain.gain.value') < A.evaluate('musicGain.gain.value'), '%.2f против %.2f' % (M.evaluate('musicGain.gain.value'), A.evaluate('musicGain.gain.value')))
             A.evaluate("window.__pyr.send({ type: 'timer', minutes: 0.5 })"); time.sleep(20); mid = S(C)['fade']
             ok('по таймеру плавно стихает', 0 < mid < .75, 'громкость на полпути %.2f' % mid); ok('и останавливается у всех', wait(lambda: not any(S(p)['playing'] for p in (M, A, C)), 15))
-            for kind in ('light', 'ocean', 'stars', 'stone', 'rain'):
+            for kind in ('light', 'ocean', 'stars', 'stone', 'rain', 'space', 'stream', 'breath'):
                 select(A, kind); good = wait(lambda: all(S(p)['playing'] and S(p)['trackId'].startswith('gen:' + kind) for p in (M, A, C)), 20); time.sleep(8 if kind != 'rain' else 9)
                 ok(kind + ': звучит у всех троих', good); same([A, C], kind + ': звук совпадает')
+            # фоновый поток сломан: страница считает сама и звучит так же
+            C.add_init_script("window.Worker = function () { throw new Error('нет потоков'); }"); C.reload(); wait(lambda: C.evaluate('!!window.__pyr'), 15)
+            if C.is_visible('#enter'): C.click('#enter')
+            ok('без фонового потока музыка всё равно идёт', wait(lambda: S(C)['playing'], 30) and C.evaluate('genFails') >= 2); C.evaluate('window.__pyr.setMic(false)'); time.sleep(5); same([A, C], 'и звук тот же')
+            A.evaluate("genWorker.terminate(); genWorker = { postMessage() { }, terminate() { } }; genFails = 0")      # поток завис: молчит, но не падает
+            select(A, 'space'); ok('поток завис: через 15 с считает страница', wait(lambda: all(S(p)['playing'] and S(p)['trackId'].startswith('gen:space') for p in (M, A, C)), 40)); time.sleep(4); same([M, A], 'и звук тот же')
             tr = [x for x in json.loads(M.evaluate("fetch('/api/tracks').then(r => r.text())")) if x['group'] != 'gen' and not x['bad']]
             if tr:
                 A.evaluate("id => window.__pyr.send({ type: 'select', trackId: id })", tr[0]['id']); ok('обычный файл после этого играет как раньше', wait(lambda: all(S(p)['playing'] for p in (M, A, C)), 20) and M.inner_text('#rem') != '∞')
+            cx = br.new_context(viewport={'width': 390, 'height': 844}, locale='ru-RU', has_touch=True, is_mobile=True, user_agent='Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1')
+            cx.add_init_script("navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('', 'NotAllowedError')); Object.defineProperty(navigator, 'audioSession', { value: { type: 'auto' } });")
+            D = cx.new_page(); D.goto(link); D.fill('#name', 'Глеб'); D.tap('#enter'); wait(lambda: S(D)['playing'], 25)
+            ok('айфон без микрофона: режим проигрывателя и тихий звук', D.evaluate("navigator.audioSession.type") == 'playback' and not D.evaluate('quietEl.paused'), D.evaluate("navigator.audioSession.type"))
+            D.evaluate("micOn = false; lateMic = 0"); ok('и подсказка про беззвучный режим', wait(lambda: 'беззвучный' in D.inner_text('#hint') and D.evaluate("document.querySelector('#hint').classList.contains('on')"), 9), D.inner_text('#hint')); D.screenshot(path='/tmp/silent.png')
+            D.tap('#hint'); time.sleep(1.2); ok('касание её убирает', not D.evaluate("document.querySelector('#hint').classList.contains('on')")); D.close()
             ok('ошибок на страницах нет', not any(p.errs for p in (M, A, C)), [p.errs for p in (M, A, C)])
     finally: srv.kill(); os.remove(tap)
 

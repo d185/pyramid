@@ -54,7 +54,7 @@ function client(room, key, sid, name, opts) {
     {
       const A = client('gen', 'kA', 'sA', 'А'), B = client('gen', 'kB', 'sB', 'Б');
       await A.wait(() => A.welcome); await B.wait(() => B.welcome);
-      ok('бесконечные звучания есть в списке', A.welcome.tracks.filter(x => x.group === 'gen').length === 6);
+      ok('бесконечные звучания есть в списке', A.welcome.tracks.filter(x => x.group === 'gen' && /^[A-Z][a-z]+( [a-zA-Z]+)+$/.test(x.title)).length === 9);
       B.send({ type: 'select', trackId: 'gen:light' }); await sleep(150);
       ok('гость звучание не выбирает', !A.last('load'));
       A.send({ type: 'select', trackId: 'gen:light' });

@@ -69,8 +69,11 @@ const UPLOAD_RE = /^u-([0-9a-f]{12})-([0-9a-z]+-[0-9a-f]{16})-(.*)$/;
 
 /* Бесконечные звучания: файлов у них нет, звук считают сами телефоны (public/ambient.js).
    Номер встречи — зерно — выбирает сервер, поэтому у всех в комнате звучит одно и то же. */
-const GENS = ['light', 'bowls', 'ocean', 'stars', 'stone', 'rain'].map(k => ({ id: 'gen:' + k, title: k, url: '', group: 'gen', size: 0, bad: null }));
-const GEN_RE = new RegExp('^gen:(' + GENS.map(g => g.title).join('|') + '):[0-9]{1,10}$');
+const GENS = Object.entries({
+  light: 'Warm Light', bowls: 'Singing Bowls', ocean: 'Night Ocean', stars: 'Starry Sky', stone: 'Voice of Stone', rain: 'Quiet Rain',
+  space: 'Deep Space', stream: 'Mountain Stream', breath: 'Calm Breath'
+}).map(([k, title]) => ({ id: 'gen:' + k, title, url: '', group: 'gen', size: 0, bad: null }));   // названия одни на всех языках
+const GEN_RE = new RegExp('^gen:(' + GENS.map(g => g.id.slice(4)).join('|') + '):[0-9]{1,10}$');
 const freshSeed = id => /^gen:[a-z]+$/.test(id) ? id + ':' + crypto.randomInt(1, 2 ** 31) : id;
 function knownTrack(room, id) { return GEN_RE.test(id) || listTracks(room).some(x => x.id === id && !x.bad); }
 

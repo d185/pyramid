@@ -470,12 +470,13 @@ let micMutedAt = 0, micBusy = false, micRetryAt = 0, micWait = 2000, micRestarts
 /* Пока телефон отдаёт микрофон, человек мог выйти из комнаты. Тогда пришедшую
    дорожку сразу гасим: микрофон не должен остаться включённым на главной. */
 let micTurn = 0;
-const micFail = e => { if (!e || !e.gone) micError = (e && e.name) || 'error'; tellMic(); };
+const micFail = e => { if (!e || !e.gone) micError = (e && e.name) || 'error'; if ((!e || !e.gone) && !micTrack()) soundMode(false); tellMic(); };
 /* сказать остальным, слышно ли нас; повторно одно и то же не шлём */
 let micSaid = null;
 function tellMic() { const on = micOn && !micError; if (joined && on !== micSaid && wsSend({ type: 'mic', on })) micSaid = on; }
 async function getMic() {
   const turn = micTurn;
+  soundMode(true);                                   // иначе айфон в режиме проигрывателя микрофон не отдаст
   const s = await navigator.mediaDevices.getUserMedia({
     // в наушниках эхоподавление только портит голос; подавление шума полезно всегда
     audio: { echoCancellation: !headphones, noiseSuppression: true, autoGainControl: !headphones, channelCount: 1 }, video: false

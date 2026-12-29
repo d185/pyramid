@@ -39,10 +39,33 @@ function wakeAudio() {
 function retryMusic() {
   if (actx && actx.state !== 'running') actx.resume().then(() => { if (actx.state === 'running') musicBlocked = false; }).catch(() => { });
   if (vctx && vctx !== actx && vctx.state !== 'running') vctx.resume().catch(() => { });
+  if (quietEl && quietEl.paused && !micTrack() && document.body.classList.contains('in-room')) quietEl.play().catch(() => { });   // после звонка
 }
 ['touchend', 'click', 'keydown'].forEach(ev => document.addEventListener(ev, retryMusic, { passive: true }));
 
 let keepAlive = null;
+/* Беззвучный режим айфона глушит звуковой движок, если страница не держит микрофон.
+   Два средства: сказать системе, что это проигрыватель (iOS 17 и новее), и держать
+   включённым обычный звуковой элемент с тишиной (он к рычажку равнодушен).
+   С микрофоном это не нужно: разговор звучит в любом режиме. */
+const applePhone = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform || ''));
+let quietEl = null;
+function quietWav() {
+  const n = 3200, b = new Uint8Array(44 + n * 2), d = new DataView(b.buffer), put = (o, s) => { for (let i = 0; i < 4; i++) b[o + i] = s.charCodeAt(i); };
+  put(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); put(8, 'WAVE'); put(12, 'fmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true);
+  d.setUint32(24, 16000, true); d.setUint32(28, 32000, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); put(36, 'data'); d.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+}
+function soundMode(mic) {                            // mic: true — разговор, false — только слушаем, null — вышли
+  try { if (navigator.audioSession) navigator.audioSession.type = mic === null ? 'auto' : mic ? 'play-and-record' : 'playback'; } catch (e) { }
+  if (quietEl && mic !== false) quietEl.pause();
+  if (quietEl && mic === false) { const p = quietEl.play(); if (p && p.catch) p.catch(() => { }); }
+}
+function blessQuiet() {                              // в самом касании: потом айфон уже не разрешит
+  if (!applePhone) return;
+  if (!quietEl) { quietEl = new Audio(quietWav()); quietEl.loop = true; quietEl.setAttribute('playsinline', ''); }
+  const p = quietEl.play(); if (p && p.catch) p.catch(() => { });
+}
 function silenceStream(ctx) {
   const osc = ctx.createOscillator(), dst = ctx.createMediaStreamDestination();
   osc.connect(dst); osc.start();
@@ -98,20 +121,38 @@ function trackOf(id) {
   const g = genOf(id), tr = tracks.find(x => x.id === (g ? 'gen:' + g.kind : id));
   return tr && g ? Object.assign({}, tr, { id, base: tr.id, gen: g }) : tr;
 }
-function titleOf(tr) { return !tr ? '' : /^gen:/.test(tr.id) ? t('gen.' + tr.id.split(':')[1]) : tr.title; }
-function genRender(T, from, n) {
+function titleOf(tr) { return tr ? tr.title : ''; }           // у звучаний названия даёт сервер, английские на всех языках
+/* Поток не поднялся дважды или замолчал: считаем на самой странице, маленькими частями,
+   с передышками. Комната остаётся живой, а музыка не пропадает. */
+let genLocal = null, genFails = 0;
+function genHere() {
+  return genLocal = genLocal || new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'ambient.js'; s.onload = () => res(window.Ambient); s.onerror = () => { genLocal = null; s.remove(); rej(new Error('network')); };
+    document.head.appendChild(s);
+  });
+}
+function genDrop(gone) {
+  const all = [...genWait.values()]; genWait.clear();
+  try { genWorker && genWorker.terminate(); } catch (e) { }
+  genWorker = null; genFails += gone ? 2 : 1;
+  all.forEach(w => w.rej(new Error('network')));
+}
+async function genRender(T, from, n) {
+  if (genFails >= 2) { const [l, r] = await (await genHere()).renderSliced(T.gen.kind, T.gen.seed, actx.sampleRate, from, n); return { l, r }; }
   return new Promise((res, rej) => {
     if (!genWorker) {
-      genWorker = new Worker('ambient-worker.js');
+      try { genWorker = new Worker('ambient-worker.js'); } catch (e) { genFails = 2; rej(e); return; }
       genWorker.onmessage = e => {
         const w = genWait.get(e.data.n); if (!w) return;
-        genWait.delete(e.data.n); e.data.error ? w.rej(new Error(e.data.error)) : w.res(e.data);
+        genWait.delete(e.data.n); genFails = 0; e.data.error ? w.rej(new Error(e.data.error)) : w.res(e.data);
       };
       // поток не поднялся (сеть моргнула в момент загрузки) — следующая просьба начнёт новый
-      genWorker.onerror = () => { const all = [...genWait.values()]; genWait.clear(); genWorker = null; all.forEach(w => w.rej(new Error('network'))); };
+      genWorker.onerror = () => genDrop(false);
     }
     const key = ++genKey;
-    genWait.set(key, { res, rej });
+    const late = setTimeout(() => { if (genWait.has(key)) genDrop(true); }, 15000);      // обычно кусок готов за секунду
+    genWait.set(key, { res: x => { clearTimeout(late); res(x); }, rej: e => { clearTimeout(late); rej(e); } });
     genWorker.postMessage({ key, id: T.gen.kind, seed: T.gen.seed, sr: actx.sampleRate, from, n });
   });
 }

@@ -32,6 +32,9 @@
   /* медленная волна от 0 до 1; сдвиг берётся из зерна, чтобы у встреч было разное начало */
   function slow(t, period, seed, k) { return 0.5 + 0.5 * Math.sin(TAU * (t / period + rnd(seed, 901, k))); }
 
+  /* плавный случайный рельеф от 0 до 1: точки через равные шаги, между ними гладко */
+  function relief(x, seed, k) { var n = Math.floor(x), f = x - n, a = rnd(seed, k, n), b = rnd(seed, k, n + 1); return a + (b - a) * f * f * (3 - 2 * f); }
+
   /* ---------- формы волны: сумма нескольких обертонов ---------- */
   var SIZE = 2048;
   function table(amps) {
@@ -51,18 +54,21 @@
     this.sr = sr; this.n = n;
     this.l = new Float32Array(n); this.r = new Float32Array(n);      // прямой звук
     this.wl = new Float32Array(n); this.wr = new Float32Array(n);    // в отзвук
+    this.ops = null;                                                 // список дел, если считаем по частям
   }
 
   /* Одна нота. env(сек от начала ноты) — громкость; она посчитана формулой,
      поэтому ноту можно начать считать с любой её середины. */
   function tone(m, t0, wave, wave2, freq, at, len, env, o) {
+    if (at + len < t0 || at > t0 + m.n / m.sr) return;
+    if (m.ops) { m.ops.push(function () { tone(m, t0, wave, wave2, freq, at, len, env, o); }); return; }
     var sr = m.sr, a = Math.max(0, Math.ceil((at - t0) * sr)), b = Math.min(m.n, Math.floor((at + len - t0) * sr));
     if (b <= a) return;
     var pan = o.pan || 0, gl = Math.cos((pan + 1) * Math.PI / 4) * o.gain, gr = Math.sin((pan + 1) * Math.PI / 4) * o.gain;
     var dry = o.dry === undefined ? 1 : o.dry, wet = o.wet === undefined ? 0.5 : o.wet;
-    var bright = o.bright || null, vib = o.vib || 0, vr = o.vibRate || 0.13, ph0 = o.phase || 0;
+    var bright = o.bright || null, vib = o.vib || 0, vr = o.vibRate || 0.13, ph0 = o.phase || 0, ch = o.chirp || 0;
     // фаза считается от начала ноты, включая набежавшую от дрожания высоты
-    function phaseAt(x) { return freq * x + (vib ? freq * vib / (TAU * vr) * (1 - Math.cos(TAU * vr * x)) : 0) + ph0; }
+    function phaseAt(x) { return freq * x + (ch ? freq * ch * x * x / 2 : 0) + (vib ? freq * vib / (TAU * vr) * (1 - Math.cos(TAU * vr * x)) : 0) + ph0; }
     var i = a, x = t0 + i / sr - at, e0 = env(x), b0 = bright ? bright(t0 + i / sr) : 0;
     var mask = SIZE - 1;
     while (i < b) {
@@ -112,6 +118,7 @@
   };
   /* полоса шума с плывущей частотой и громкостью */
   function band(m, t0, seed, f, gain, o) {
+    if (m.ops) { m.ops.push(function () { band(m, t0, seed, f, gain, o); }); return; }
     var sr = m.sr, n = m.n, first = Math.round(t0 * sr), q = o.q || 0.7, wet = o.wet || 0, dry = o.dry === undefined ? 1 : o.dry;
     for (var ch = 0; ch < 2; ch++) {
       var ns = new Noise(sr, first, seed * 2 + ch), out = ch ? m.r : m.l, w = ch ? m.wr : m.wl;
@@ -136,6 +143,7 @@
   var LINES = [0.0437, 0.0521, 0.0613, 0.0709, 0.0797, 0.0883, 0.0971, 0.1093];
   var DIFF = [[0.0047, 0.0071, 0.0113, 0.0171], [0.0053, 0.0079, 0.0107, 0.0181]];
   function reverb(m, t0, seconds, damp) {
+    if (m.ops) { m.ops.push(function () { reverb(m, t0, seconds, damp); }); return; }
     var sr = m.sr, n = m.n, k, i, ch;
     for (ch = 0; ch < 2; ch++) DIFF[ch].forEach(function (d) {          // размыть удары
       var len = Math.round(d * sr), buf = new Float32Array(len), p = 0, x = ch ? m.wr : m.wl;
@@ -362,19 +370,121 @@
         voices: [{ lo: 36, hi: 47, period: 29.9, gain: 0.13, detune: 2 }, { lo: 50, hi: 60, period: 22.7, gain: 0.11 }, { lo: 59, hi: 69, period: 35.3, gain: 0.075, detune: 5 }]
       });
       reverb(m, t0, 5.5, 3400);
+    },
+
+    /* Deep Space: огромный низкий тон, медленный «солнечный ветер» и далёкие голоса, которые плывут по высоте */
+    space: function (m, t0, seed) {
+      var t1 = t0 + m.n / m.sr;
+      [[55, 0.10, 53], [82.41, 0.10, 71], [110, 0.15, 61], [164.81, 0.10, 47], [220, 0.05, 83]].forEach(function (d, i) {
+        [-1, 1].forEach(function (s) {
+          tone(m, t0, SINE, DARK, d[0] * (1 + s * 0.0006 * (i + 1)), 0, 1e9, function (x) { return 0.35 + 0.65 * slow(x, d[2], seed, 120 + i * 2 + (s > 0)); },
+            { gain: d[1], pan: s * 0.55, wet: 0.35, dry: 0.8, phase: rnd(seed, 121, i * 2 + (s > 0)), bright: function (t) { return 0.8 * slow(t, 89, seed, 130 + i); } });
+        });
+      });
+      // ветер: узкая полоса шума медленно ходит вверх и вниз, слева и справа по-разному
+      band(m, t0, seed + 1, function (t, c) { return 240 * Math.pow(2, 2.3 * slow(t, 47, seed, 132 + c) * (0.5 + 0.5 * slow(t, 113, seed, 134))); }, function (t, c) { return 0.012 + 0.045 * Math.pow(slow(t, 39, seed, 135 + c), 2); }, { q: 5, wet: 0.7, dry: 0.5 });
+      band(m, t0, seed + 2, function (t, c) { return 1500 + 1300 * slow(t, 67, seed, 138 + c); }, function (t, c) { return 0.002 + 0.007 * slow(t, 31, seed, 140 + c); }, { q: 1.6, wet: 0.8, dry: 0.3 });
+      band(m, t0, seed + 3, function () { return 95; }, function (t) { return 0.03 + 0.05 * slow(t, 59, seed, 142); }, { q: 0.7, low: 1 });
+      // далёкие голоса: нота за полминуты всплывает, чуть сползает на тон и уходит
+      [[19.3, [64, 69, 71, 76], 0.055], [27.1, [57, 59, 64], 0.07], [41.9, [81, 83, 88], 0.022]].forEach(function (v, i) {
+        loops(t0, t1, i + 1, v[0], 34, seed, function (at, n) {
+          var f = midi(v[1][mix(seed, 144 + i, n) % v[1].length]), up = rnd(seed, 147 + i, n) < 0.5 ? 1 : -1, pan = (rnd(seed, 150 + i, n) - 0.5) * 1.6;
+          [-1, 1].forEach(function (s) {
+            tone(m, t0, SINE, WARM, f * (1 + s * 0.0013), at, 34, swell(15, 17, 34), { gain: v[2] * (0.6 + 0.4 * rnd(seed, 153 + i, n)), pan: clamp(pan + s * 0.3, -1, 1), wet: 1, dry: 0.12,
+              vib: 0.058 * up, vibRate: 1 / 68, phase: rnd(seed, 156 + i, n * 2 + (s > 0)), bright: function () { return 0.22; } });
+          });
+        });
+      });
+      reverb(m, t0, 8, 2900);
+    },
+
+    /* Mountain Stream: живой ручей по камням. Вода здесь не накатывает, а журчит: тысячи пузырьков, у каждого свой тон */
+    stream: function (m, t0, seed) {
+      var t1 = t0 + m.n / m.sr;
+      function flow(t, k) { return 0.45 + 0.55 * relief(t * 1.7, seed, 160 + k) * (0.5 + relief(t * 0.31, seed, 163 + k)); }
+      band(m, t0, seed + 1, function (t, c) { return 620 + 420 * relief(t * 2.3, seed, 166 + c); }, function (t, c) { return 0.075 * flow(t, c); }, { q: 0.7, wet: 0.05 });
+      band(m, t0, seed + 2, function (t, c) { return 2100 + 900 * relief(t * 1.9, seed, 168 + c); }, function (t, c) { return 0.036 * flow(t, c); }, { q: 0.6 });
+      band(m, t0, seed + 3, function () { return 260; }, function (t) { return 0.075 * flow(t, 2); }, { q: 0.7, low: 1 });
+      /* пузырёк, всплывая, звенит чуть выше: короткий тон с подъёмом. Два ряда: мелкие и крупные */
+      [[0.017, 0.62, 480, 1.7, 0.03, 0.055, 0.16], [0.083, 0.75, 210, 1.1, 0.07, 0.10, 0.17]].forEach(function (v, w) {
+        var a = Math.floor((t0 - 0.5) / v[0]), b = Math.ceil(t1 / v[0]), q = 170 + w * 10;
+        for (var n = Math.max(0, a); n <= b; n++) {
+          if (rnd(seed, q, n) > v[1] * flow(n * v[0], 0)) continue;
+          var place = mix(seed, q + 1, n) % 5, len = (v[4] + v[5] * rnd(seed, q + 2, n)) * 2.4;      // пять камней, у каждого своё место и своя высота
+          var f = v[2] * Math.pow(2, v[3] * (0.55 * rnd(seed, q + 3, place) + 0.45 * rnd(seed, q + 4, n)));
+          tone(m, t0, SINE, null, f, (n + rnd(seed, q + 5, n)) * v[0], len, strike(0.005, len * 0.9, len), {
+            gain: v[6] * (0.12 + 0.88 * Math.pow(rnd(seed, q + 6, n), 4)), pan: clamp((place - 2) * 0.36 + (rnd(seed, q + 7, n) - 0.5) * 0.3, -1, 1), wet: 0.12, chirp: 1.2 + 3.5 * rnd(seed, q + 8, n), phase: 0
+          });
+        }
+      });
+      // редкие деревянные ноты вдалеке
+      loops(t0, t1, 1, 8.9, 7, seed, function (at, n) {
+        if (rnd(seed, 190, n) < 0.3) return;
+        var f = midi([50, 54, 57, 59, 62, 66, 69][mix(seed, 191, n) % 7]), g = 0.045 + 0.03 * rnd(seed, 192, n), pan = (rnd(seed, 193, n) - 0.5) * 1.2;
+        [[1, 1, 4.2], [3.93, 0.13, 1.1], [9.2, 0.03, 0.5]].forEach(function (p) { tone(m, t0, SINE, null, f * p[0], at, 7, strike(0.012, p[2], 7), { gain: g * p[1], pan: pan, dry: 0.4, wet: 0.7, phase: 0 }); });
+      });
+      pads(m, t0, seed, {
+        id: 8, chords: [[38, 45, 50, 57, 62, 66], [43, 50, 54, 59, 62, 69], [40, 47, 54, 57, 62, 64], [35, 42, 50, 54, 59, 66]], every: 89, bright: 0.22, wet: 0.55, dry: 0.55,
+        voices: [{ lo: 35, hi: 47, period: 31.7, gain: 0.04, detune: 2 }, { lo: 50, hi: 59, period: 24.1, gain: 0.038 }, { lo: 57, hi: 69, period: 36.7, gain: 0.028, detune: 5 }]
+      });
+      reverb(m, t0, 4.5, 3800);
+    },
+
+    /* Calm Breath: звук сам дышит, пять секунд вдох и шесть выдох. Можно дышать вместе с ним, и вся комната дышит в такт */
+    breath: function (m, t0, seed) {
+      var IN = 5, OUT = 6, PER = IN + OUT, t1 = t0 + m.n / m.sr;
+      function at(t) { return t - Math.floor(t / PER) * PER; }
+      function lung(t) { var x = at(t); return x < IN ? smooth(x / IN) : 1 - smooth((x - IN) / OUT); }      // сколько воздуха: 0…1
+      function air(t) { var x = at(t); return x < IN ? 0.62 * Math.pow(Math.sin(Math.PI * x / IN), 1.4) : Math.pow(Math.sin(Math.PI * Math.pow((x - IN) / OUT, 0.72)), 1.4); }
+      function pitch(t) { var x = at(t); return x < IN ? 900 + 900 * smooth(x / IN) : 1300 - 850 * smooth((x - IN) / OUT); }
+      band(m, t0, seed + 1, function (t, c) { return pitch(t) * (c ? 1.05 : 0.96); }, function (t) { return 0.085 * air(t); }, { q: 0.9, wet: 0.25 });
+      band(m, t0, seed + 2, function (t) { return 0.36 * pitch(t); }, function (t) { return 0.075 * air(t); }, { q: 0.8, wet: 0.2 });
+      // тихая опора, чтобы между вдохами не было пустоты
+      [[73.42, 0.13], [110, 0.10], [146.83, 0.07]].forEach(function (d, i) {
+        [-1, 1].forEach(function (s) { tone(m, t0, SINE, DARK, d[0] * (1 + s * 0.0008), 0, 1e9, function (x) { return 0.55 + 0.45 * lung(x); }, { gain: d[1], pan: s * 0.5, wet: 0.3, phase: rnd(seed, 201, i * 2 + (s > 0)), bright: function (t) { return 0.5 * lung(t); } }); });
+      });
+      /* на вдохе аккорд раскрывается снизу вверх, на выдохе тает; меняется раз в шесть дыханий */
+      var chords = [[50, 57, 62, 66, 69, 74], [47, 54, 59, 62, 69, 74], [43, 50, 59, 62, 66, 71], [45, 52, 57, 62, 64, 71]];
+      for (var n = Math.max(0, Math.floor((t0 - 4) / PER)); n * PER < t1; n++) {
+        chordAt(n * PER, seed, chords, PER * 6).forEach(function (note, i) {
+          var late = i * 0.45, len = PER + 2.5 - late, env = swell(IN - late * 0.6, OUT + 1.2, len);
+          [-1, 1].forEach(function (s) {
+            tone(m, t0, DARK, WARM, midi(note) * (1 + s * 0.0016), n * PER + late, len, env, { gain: 0.115 * Math.pow(0.8, i), pan: clamp((i % 2 ? 0.3 : -0.3) + s * 0.5, -1, 1), wet: 0.55, dry: 0.65,
+              vib: 0.0008, vibRate: 0.17, phase: rnd(seed, 203 + i, n * 2 + (s > 0)), bright: function (t) { return 0.42 * lung(t); } });
+          });
+        });
+      }
+      reverb(m, t0, 5, 3300);
     }
   };
   /* громкость выровнена измерением: все звучания одинаковы на слух */
-  var LEVEL = { light: 0.46, bowls: 1.02, ocean: 1.63, stars: 1.13, stone: 1, rain: 1.44 };
+  var LEVEL = { light: 0.46, bowls: 1.02, ocean: 1.63, stars: 1.13, stone: 1, rain: 1.44, space: 0.95, stream: 3.45, breath: 0.88 };
 
   /* Кусок звука: с секунды from длиной n отсчётов. Два канала Float32Array. */
   function render(id, seed, sr, fromSample, n) {
+    var j = job(id, seed, sr, fromSample, n); SCENES[id](j.m, j.t0, seed | 0); return finish(j);
+  }
+  /* То же самое, но по частям, с передышками: для страницы, где фонового потока нет.
+     Между частями страница успевает рисовать и отвечать на нажатия. */
+  function renderSliced(id, seed, sr, fromSample, n) {
+    var j = job(id, seed, sr, fromSample, n); j.m.ops = []; SCENES[id](j.m, j.t0, seed | 0);
+    var ops = j.m.ops, i = 0; j.m.ops = null;
+    return new Promise(function (res, rej) {
+      (function step() {
+        try { for (var t = Date.now(); i < ops.length && Date.now() - t < 14; i++) ops[i](); } catch (e) { return rej(e); }
+        if (i < ops.length) setTimeout(step, 0); else res(finish(j));
+      })();
+    });
+  }
+  function job(id, seed, sr, fromSample, n) {
     var pre = Math.min(fromSample, Math.round(PREROLL * sr)), first = fromSample - pre;
     pre -= first % BLOCK; first += first % BLOCK ? BLOCK - first % BLOCK : 0; pre = fromSample - first;   // шаг обновлений одинаков для всех
     if (pre < 0) { first = Math.max(0, first - BLOCK); pre = fromSample - first; }
-    var m = new Mix(sr, pre + n), t0 = first / sr;
-    SCENES[id](m, t0, seed | 0);
-    var g = LEVEL[id], L = new Float32Array(n), R = new Float32Array(n), i, j, l, r;
+    return { m: new Mix(sr, pre + n), t0: first / sr, id: id, pre: pre, n: n, sr: sr, from: fromSample };
+  }
+  function finish(q) {
+    var m = q.m, pre = q.pre, n = q.n, sr = q.sr, fromSample = q.from;
+    var g = LEVEL[q.id], L = new Float32Array(n), R = new Float32Array(n), i, j, l, r;
     var hp = 1 - Math.exp(-TAU * 28 / sr), zl = 0, zr = 0;
     for (i = 0; i < pre + n; i++) {
       l = m.l[i]; r = m.r[i]; zl += hp * (l - zl); zr += hp * (r - zr);
@@ -389,6 +499,6 @@
   }
   function soft(x) { var a = x < 0 ? -x : x; if (a <= 0.6) return x; a = 0.6 + 0.35 * Math.tanh((a - 0.6) / 0.35); return x < 0 ? -a : a; }
 
-  root.Ambient = { ids: Object.keys(SCENES), render: render, level: LEVEL, PREROLL: PREROLL };
+  root.Ambient = { ids: Object.keys(SCENES), render: render, renderSliced: renderSliced, level: LEVEL, PREROLL: PREROLL };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.Ambient;
 })(typeof self !== 'undefined' ? self : globalThis);
